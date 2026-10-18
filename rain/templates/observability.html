@@ -1,0 +1,139 @@
+{% extends "base.html" %}
+{% block title %}rain — observability{% endblock %}
+{% block body_class %}settings obs{% endblock %}
+
+{% block content %}
+<h1>Observability</h1>
+
+{% set st = status %}
+<section class="panel">
+  <h2 id="pipeline">Is anything new getting in?</h2>
+  {% if st.ok %}
+  <div class="health"><span class="dot ok"></span><strong>Pipeline healthy</strong></div>
+  {% else %}
+  <div class="health"><span class="dot failed"></span><strong>Needs attention</strong></div>
+  <ul class="problems">
+    {% for p in st.problems %}<li>{{ p }}</li>{% endfor %}
+  </ul>
+  {% endif %}
+  <div class="kv">
+    <div><span class="n">{{ st.crashpad.newest_block[:10] if st.crashpad.newest_block else '—' }}</span>
+      <span class="l">newest crashpad entry</span></div>
+    <div><span class="n">{{ st.crashpad.mtime[:10] if st.crashpad.mtime else '—' }}</span>
+      <span class="l">crashpad file changed</span></div>
+    <div><span class="n">{% if st.stats.sync_ok is sameas true %}ok{% elif st.stats.sync_ok is sameas false %}failed{% else %}—{% endif %}</span>
+      <span class="l">last vault sync</span></div>
+    <div><span class="n">{{ st.login_expiry.strftime('%Y-%m-%d') if st.login_expiry else '—' }}</span>
+      <span class="l">Claude login expires</span></div>
+    <div><span class="n">{{ st.backlog }}</span><span class="l">waiting</span></div>
+    <div><span class="n">{{ feed_total }}</span><span class="l">in the feed</span></div>
+  </div>
+
+  <h3 class="sub">Recent runs</h3>
+  <div class="tablewrap">
+  <table class="obs-table">
+    <thead><tr><th>run</th><th>started (UTC)</th><th>status</th><th>sync</th><th>new links</th><th>done</th><th>failed</th><th>droplets</th><th>note</th></tr></thead>
+    <tbody>
+    {% for r in runs %}
+    <tr>
+      <td>#{{ r.id }} <span class="muted">{{ r.kind }}</span></td>
+      <td>{{ r.started_at[5:16] }}</td>
+      <td><span class="state s-{{ r.status }}">{{ r.status }}</span></td>
+      <td>{% if r.s.sync_ok is sameas true %}ok{% elif r.s.sync_ok is sameas false %}<span class="state s-failed">failed</span>{% else %}<span class="muted">—</span>{% endif %}</td>
+      <td>{{ r.s.new_url_sources if r.s.new_url_sources is defined else '—' }}</td>
+      <td>{{ r.s.sources_ok or 0 }}</td>
+      <td>{{ r.s.sources_failed or 0 }}</td>
+      <td>{{ r.s.droplets or 0 }}</td>
+      <td class="muted small">{{ (r.error or r.s.skipped or r.s.idle or r.s.sync_error or '')[:120] }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<section class="panel">
+  <h2 id="latest">Latest links in the crashpad</h2>
+  <p class="hint">The newest {{ entries|length }} entries in the crashpad file on the server,
+    and what rain made of each one. If the links you saved recently are missing from the
+    top of this list, the vault sync is not bringing them in.</p>
+  {% if entries_error %}<p class="error">{{ entries_error }}</p>{% endif %}
+  <div class="chips">
+    {% for k, n in entry_counts|dictsort %}<span class="state s-{{ k|replace(' ', '-') }}">{{ k }} · {{ n }}</span>{% endfor %}
+  </div>
+  <div class="tablewrap">
+  <table class="obs-table">
+    <thead><tr><th>saved</th><th>entry</th><th>state</th><th>detail</th></tr></thead>
+    <tbody>
+    {% for e in entries %}
+    <tr>
+      <td class="nowrap">{{ e.at[5:] }}</td>
+      <td class="entry">
+        {% if e.kind == 'url' %}<a href="{{ e.key }}" target="_blank" rel="noopener noreferrer">{{ e.title or e.label }}</a>
+        {% if e.title %}<span class="muted small block">{{ e.label[:90] }}</span>{% endif %}
+        {% else %}<span class="pill">#rain</span> {{ e.label }}{% endif %}
+      </td>
+      <td><span class="state s-{{ e.state|replace(' ', '-') }}">{{ e.state }}</span></td>
+      <td class="muted small">{{ e.detail }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+
+  <h3 class="sub">Most recently touched in the database</h3>
+  <ul class="failing">
+    {% for s in recent_sources %}
+    <li><div>
+      {% if s.url %}<a href="{{ s.url }}" target="_blank" rel="noopener noreferrer">{{ s.title or s.url[:80] }}</a>
+      {% else %}<span>{{ s.title or s.key }}</span>{% endif %}
+      <span class="why">{{ s.status }} · {{ s.droplets }} droplets · updated {{ s.updated_at[:16] }}{% if s.error and s.status != 'ok' %} · {{ s.error[:120] }}{% endif %}</span>
+    </div></li>
+    {% endfor %}
+  </ul>
+</section>
+
+<section class="panel">
+  <h2 id="flow">The feed, from above</h2>
+  <p class="hint">Every droplet currently in the feed, in the order you would scroll
+    through it. Move the sliders to preview a different ranking; nothing changes until you
+    press Apply.{% if pins %} The current order includes {{ pins }} manual “next from
+    source” placement(s); the preview ignores them, and Apply clears them.{% endif %}</p>
+
+  <form method="post" action="/settings/ranking" id="sandbox" class="sandbox">
+    <input type="hidden" name="back" value="/observability?applied=1#flow">
+    <label>Gravity <output id="g-out">{{ params.g }}</output>
+      <input type="range" name="gravity" id="g" min="0" max="3" step="0.05" value="{{ params.g }}"></label>
+    <label>Source mixing <output id="sf-out">{{ params.sf }}</output>
+      <input type="range" name="source_fatigue" id="sf" min="0.05" max="1" step="0.05" value="{{ params.sf }}"></label>
+    <label>Day mixing <output id="df-out">{{ params.df }}</output>
+      <input type="range" name="day_fatigue" id="df" min="0.05" max="1" step="0.05" value="{{ params.df }}"></label>
+    <div class="btnrow">
+      <button class="btn" type="submit" id="apply" disabled>Apply to feed</button>
+      <button class="btn ghost" type="button" id="revert" disabled>Revert</button>
+      <span class="hint" style="margin:0" id="sandbox-note"></span>
+    </div>
+  </form>
+  {% if request.query_params.get('applied') %}<div class="saved">Ranking applied to the feed.</div>{% endif %}
+
+  <div class="strip-legend">
+    <span>Each cell is one droplet, left to right in feed order, shaded by how recently the
+      source was <em>saved</em> in the crashpad:</span>
+    <span class="scale"><i class="a0"></i>today <i class="a1"></i>≤3d <i class="a2"></i>≤7d <i class="a3"></i>≤30d <i class="a4"></i>older</span>
+  </div>
+  <div id="strip" class="strip" aria-label="feed overview"></div>
+
+  <div class="tablewrap">
+  <table class="obs-table" id="order">
+    <thead><tr><th>#</th><th>Δ</th><th>droplet</th><th>source</th><th title="crashpad date of the source">saved</th><th title="hours since rain wrote it">age</th><th title="adjusted priority">adj</th><th title="S/(T+2)^g">score</th><th title="after mixing">eff.</th></tr></thead>
+    <tbody><tr><td colspan="9" class="muted">loading…</td></tr></tbody>
+  </table>
+  </div>
+  <div class="btnrow"><button class="btn ghost" type="button" id="more" hidden>Show all</button></div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>window.OBS = {{ params|tojson }};</script>
+<script src="/static/observability.js?v=1" defer></script>
+{% endblock %}

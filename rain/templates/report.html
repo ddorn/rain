@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}rain — #rain report{% endblock %}
+{% block body_class %}settings letters{% endblock %}
+
+{% block content %}
+<article class="letter">
+  <p class="kicker"><a href="/letters">Letters</a> · #rain report · asked {{ (s.last_seen or '')[:10] }}</p>
+  <h1 class="letter-title">{{ question.strip().splitlines()[0] if question.strip() else '#rain' }}</h1>
+  {% if question.strip().splitlines()|length > 1 %}
+  <div class="blockquote-source" style="display:block;margin-bottom:1rem">{{ question }}</div>
+  {% endif %}
+  {% if not has_report %}<p class="hint">This question was answered before full reports existed; these are its droplets.</p>{% endif %}
+  <div class="body">{{ report_html|safe }}</div>
+</article>
+{% endblock %}

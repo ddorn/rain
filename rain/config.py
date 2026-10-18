@@ -1,0 +1,120 @@
+"""Paths, environment and secret handling for rain."""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import os
+import secrets
+from pathlib import Path
+
+ROOT = Path(os.environ.get("RAIN_ROOT", "/opt/rain"))
+DATA = Path(os.environ.get("RAIN_DATA", ROOT / "data"))
+DB_PATH = DATA / "rain.db"
+CONTENT_DIR = DATA / "content"
+LOG_DIR = DATA / "logs"
+WORK_DIR = DATA / "work"
+SECRETS_PATH = Path(os.environ.get("RAIN_SECRETS", ROOT / "secrets.env"))
+# Personal, non-secret values kept out of the repository: see private.env.example and
+# profile.example.md.
+PRIVATE_PATH = Path(os.environ.get("RAIN_PRIVATE", ROOT / "private.env"))
+PROFILE_PATH = Path(os.environ.get("RAIN_PROFILE", ROOT / "profile.md"))
+
+VAULT = Path(os.environ.get("RAIN_VAULT", "/root/obsidian"))
+CRASHPAD = Path(os.environ.get("RAIN_CRASHPAD", VAULT / "crashpad" / "💨 Crashpad.md"))
+
+CLAUDE_BIN = os.environ.get("RAIN_CLAUDE_BIN", "/root/.local/bin/claude")
+CLAUDE_CREDENTIALS = Path(
+    os.environ.get("RAIN_CLAUDE_CREDENTIALS", "/root/.claude/.credentials.json")
+)
+
+PBKDF2_ITERATIONS = 240_000
+
+
+def ensure_dirs() -> None:
+    for d in (DATA, CONTENT_DIR, LOG_DIR, WORK_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+
+
+def _read_env(path: Path) -> dict[str, str]:
+    """Parse a KEY=value file. Missing file yields an empty dict."""
+    out: dict[str, str] = {}
+    if not path.exists():
+        return out
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        out[k.strip()] = v.strip().strip("'\"")
+    return out
+
+
+def read_secrets() -> dict[str, str]:
+    return _read_env(SECRETS_PATH)
+
+
+_private = _read_env(PRIVATE_PATH)
+# Public URL of the site, used in letters and in the User-Agent rain fetches with.
+SITE = (os.environ.get("RAIN_SITE") or _private.get("RAIN_SITE")
+        or "http://localhost:8000").rstrip("/")
+# Default recipient of the letters until one is saved on the letters page.
+EMAIL_TO = os.environ.get("RAIN_EMAIL_TO") or _private.get("RAIN_EMAIL_TO", "")
+
+
+def read_profile(fallback: str) -> str:
+    """The reader's profile from profile.md, or the example when there is none."""
+    if PROFILE_PATH.exists():
+        text = PROFILE_PATH.read_text(encoding="utf-8").strip()
+        if text:
+            return text + "\n"
+    return fallback
+
+
+def write_secrets(values: dict[str, str]) -> None:
+    """Write secrets with owner-only permissions, merging over what is there."""
+    current = read_secrets()
+    current.update(values)
+    SECRETS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    body = "# rain secrets - keep this file readable only by root\n" + "".join(
+        f"{k}={v}\n" for k, v in sorted(current.items())
+    )
+    # Create with restrictive permissions from the start, never world-readable.
+    fd = os.open(SECRETS_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(body)
+    os.chmod(SECRETS_PATH, 0o600)
+
+
+def hash_password(password: str, salt: str | None = None) -> str:
+    salt = salt or secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), bytes.fromhex(salt), PBKDF2_ITERATIONS
+    )
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt}${dk.hex()}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        algo, iterations, salt, digest = stored.split("$")
+        if algo != "pbkdf2_sha256":
+            return False
+        dk = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), bytes.fromhex(salt), int(iterations)
+        )
+    except (ValueError, TypeError):
+        return False
+    return hmac.compare_digest(dk.hex(), digest)
+
+
+def session_secret() -> str:
+    """Signing key for session cookies, generated on first use."""
+    s = read_secrets()
+    key = s.get("RAIN_SECRET_KEY")
+    if not key:
+        key = secrets.token_urlsafe(48)
+        write_secrets({"RAIN_SECRET_KEY": key})
+    return key
+
+
+def password_hash() -> str | None:
+    return read_secrets().get("RAIN_PASSWORD_HASH") or None

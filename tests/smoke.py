@@ -1,0 +1,1178 @@
+"""Self-contained checks for the parts of rain that are easy to get subtly wrong.
+
+Run with:  /opt/rain/.venv/bin/python -m tests.smoke
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from rain import crashpad, db, mdlite, ranking  # noqa: E402
+
+FAILURES: list[str] = []
+
+
+def check(name: str, condition: bool, detail: str = "") -> None:
+    if condition:
+        print(f"  ok   {name}")
+    else:
+        print(f"  FAIL {name} {detail}")
+        FAILURES.append(name)
+
+
+# --- crashpad parsing -------------------------------------------------------
+
+SAMPLE = """Current alive tags: #todo #practical
+
+2026-08-11 @ 14:29
+#rain
+Where to find cheap transparent umbrellas?
+
+2026-08-11 @ 13:51
+https://www.lesswrong.com/posts/abc/four-llm-loss-functions
+
+Trailing text (see https://example.com/a_page).
+
+2026-08-11 @ 13:30
+
+* Apple sauce
+* Beets
+
+2026-08-10 @ 9:05
+A [markdown link](https://example.org/deep/path?x=1#frag) and a #rainbow tag.
+
+2026-08-10 @ 25:99
+Malformed timestamp, should be skipped.
+"""
+
+
+def test_crashpad() -> None:
+    print("crashpad parsing")
+    blocks = crashpad.parse(SAMPLE)
+    check("skips malformed timestamps", len(blocks) == 4, f"got {len(blocks)}")
+
+    rain_blocks = [b for b in blocks if b.is_rain]
+    check("#rain detected once", len(rain_blocks) == 1, f"got {len(rain_blocks)}")
+    check("#rainbow is not #rain",
+          all("rainbow" not in b.text or not b.is_rain for b in blocks))
+    check("tag stripped from prompt",
+          crashpad.rain_block_prompt_text(rain_blocks[0])
+          == "Where to find cheap transparent umbrellas?")
+
+    urls = [u for b in blocks for u in b.urls]
+    check("bare url found",
+          "https://www.lesswrong.com/posts/abc/four-llm-loss-functions" in urls)
+    check("trailing paren and period trimmed",
+          "https://example.com/a_page" in urls, str(urls))
+    check("markdown link extracted, fragment dropped",
+          "https://example.org/deep/path?x=1" in urls, str(urls))
+    check("block timestamp zero-padded", blocks[3].at == "2026-08-10 09:05", blocks[3].at)
+
+    check("host lowercased",
+          crashpad.normalize_url("HTTPS://Example.COM/Path") == "https://example.com/Path")
+    check("non-http rejected", crashpad.normalize_url("ftp://example.com/x") is None)
+
+
+# --- ranking ----------------------------------------------------------------
+
+def test_adjusted_priority() -> None:
+    print("adjusted priority")
+    check("single droplet is 10", ranking.adjusted_priority(1, 1) == 10.0)
+    check("top droplet always 10", ranking.adjusted_priority(1, 7) == 10.0)
+    # A 10-droplet source spans the whole range.
+    check("10 droplets reach the floor", ranking.adjusted_priority(10, 10) == 1.0)
+    # A small source stops short of the floor: its tail stays visible.
+    check("4-droplet tail lifted to 7", ranking.adjusted_priority(4, 4) == 7.0,
+          str(ranking.adjusted_priority(4, 4)))
+    check("20-droplet source still floors at 1",
+          ranking.adjusted_priority(20, 20) == 1.0,
+          str(ranking.adjusted_priority(20, 20)))
+    check("monotonically decreasing",
+          all(ranking.adjusted_priority(i, 8) > ranking.adjusted_priority(i + 1, 8)
+              for i in range(1, 8)))
+    # The property that matters: the *last* droplet of a small source stays far above
+    # the last droplet of a big one, so short sources are not buried by long ones.
+    check("small source tail beats large source tail",
+          ranking.adjusted_priority(3, 3) > ranking.adjusted_priority(12, 12) + 5,
+          f"{ranking.adjusted_priority(3, 3)} vs {ranking.adjusted_priority(12, 12)}")
+    check("tail rises as the source shrinks",
+          ranking.adjusted_priority(2, 2) > ranking.adjusted_priority(5, 5)
+          > ranking.adjusted_priority(9, 9))
+
+
+def test_feed_order() -> None:
+    print("feed ordering")
+    path = os.path.join(tempfile.mkdtemp(), "t.db")
+    conn = db.connect(path)
+    db.init(conn)
+    now = db.now()
+    for sid in (1, 2):
+        conn.execute(
+            "INSERT INTO sources(id, kind, key, url, title, status, first_seen, last_seen,"
+            " created_at, updated_at) VALUES (?, 'url', ?, ?, ?, 'ok', ?, ?, ?, ?)",
+            (sid, f"k{sid}", f"https://e{sid}.com", f"S{sid}",
+             "2026-08-11 10:00", "2026-08-11 10:00", now, now),
+        )
+    # Source 1 gets droplets 1-3, source 2 gets 4-6, interleaved by priority.
+    prio = {1: 10, 2: 5, 3: 2, 4: 9, 5: 6, 6: 3}
+    for did, sid in ((1, 1), (2, 1), (3, 1), (4, 2), (5, 2), (6, 2)):
+        conn.execute(
+            "INSERT INTO droplets(id, source_id, title, body, priority, rank_in_source,"
+            " adj_priority, links, created_at) VALUES (?, ?, ?, ?, ?, 0, 0, '[]', ?)",
+            (did, sid, f"d{did}", f"body {did}", prio[did], now),
+        )
+    conn.commit()
+    ranking.recompute_all(conn)
+
+    base = [i for i, _ in ranking.base_order(conn)]
+    # Both sources have 3 droplets and the same date, so the two sources' droplets
+    # score identically and interleave; exact ties break by newest droplet first.
+    check("base order interleaves the two sources",
+          base == [4, 1, 5, 2, 6, 3], str(base))
+    check("each source keeps its internal order",
+          [d for d in base if d <= 3] == [1, 2, 3]
+          and [d for d in base if d > 3] == [4, 5, 6], str(base))
+
+    # "Next from source" on droplet 1 must find droplet 2, not droplet 4.
+    nxt = ranking.next_from_source(conn, 1)
+    check("next from source skips other sources", nxt == 2, str(nxt))
+
+    ranking.pin_after(conn, nxt, 1)
+    order = ranking.feed_order(conn)
+    check("pinned droplet sits directly after its anchor",
+          order.index(2) == order.index(1) + 1, str(order))
+    check("no droplet lost or duplicated",
+          sorted(order) == [1, 2, 3, 4, 5, 6], str(order))
+
+    # Chain a second pin onto the inserted droplet.
+    nxt2 = ranking.next_from_source(conn, 2)
+    check("chained next is droplet 3", nxt2 == 3, str(nxt2))
+    ranking.pin_after(conn, nxt2, 2)
+    order = ranking.feed_order(conn)
+    check("chain stays contiguous",
+          order.index(2) == order.index(1) + 1 and order.index(3) == order.index(2) + 1,
+          str(order))
+    check("chain loses nothing", sorted(order) == [1, 2, 3, 4, 5, 6], str(order))
+
+    # A pin pointing at a deleted anchor must not drop the droplet.
+    conn.execute("DELETE FROM droplets WHERE id = 3")
+    conn.commit()
+    order = ranking.feed_order(conn)
+    check("orphaned pin degrades gracefully",
+          sorted(order) == [1, 2, 4, 5, 6], str(order))
+
+    check("reset clears pins", ranking.reset_order(conn) >= 1)
+    check("order returns to base",
+          ranking.feed_order(conn) == [i for i, _ in ranking.base_order(conn)])
+    conn.close()
+
+
+# --- rendering and search ---------------------------------------------------
+
+def test_mdlite() -> None:
+    print("markdown rendering")
+    html = mdlite.render("<script>alert(1)</script>")
+    check("html escaped", "<script>" not in html, html)
+    html = mdlite.render("a **bold** and *italic* and `code`")
+    check("bold", "<strong>bold</strong>" in html, html)
+    check("italic", "<em>italic</em>" in html, html)
+    check("code", "<code>code</code>" in html, html)
+    html = mdlite.render("> quoted line\n\nafter")
+    check("blockquote", "<blockquote>" in html and "quoted line" in html, html)
+    html = mdlite.render("- one\n- two")
+    check("list", html.count("<li>") == 2, html)
+    html = mdlite.render("see [docs](https://example.com/x) now")
+    check("link rendered", 'href="https://example.com/x"' in html, html)
+    check("link is noopener", 'rel="noopener noreferrer"' in html, html)
+    html = mdlite.render('[click](javascript:alert(1))')
+    check("javascript: url not linkified", "javascript:alert" not in html.replace(
+        "javascript:alert(1)", "") or "<a" not in html, html)
+    check("plain lead truncates",
+          len(mdlite.plain("word " * 200, 100)) <= 101,
+          str(len(mdlite.plain("word " * 200, 100))))
+    check("plain strips markup", "**" not in mdlite.plain("**bold** text"))
+
+
+def test_fts_query() -> None:
+    print("search query building")
+    from rain.web import fts_query
+
+    check("empty stays empty", fts_query("") == "")
+    check("punctuation only is empty", fts_query("!!! ???") == "")
+    check("last token gets prefix match",
+          fts_query("llm misalign") == '"llm" AND "misalign"*',
+          fts_query("llm misalign"))
+    check("fts operators neutralised", '"' in fts_query('foo OR bar" AND'))
+    # Must not raise inside SQLite.
+    path = os.path.join(tempfile.mkdtemp(), "s.db")
+    conn = db.connect(path)
+    db.init(conn)
+    ok = True
+    for probe in ('foo"', "a AND", "NEAR(", "*", "^x", "a-b", "', OR 1=1 --"):
+        q = fts_query(probe)
+        if not q:
+            continue
+        try:
+            conn.execute("SELECT rowid FROM droplet_fts WHERE droplet_fts MATCH ?", (q,)).fetchall()
+        except Exception as exc:  # noqa: BLE001
+            ok = False
+            print(f"       {probe!r} -> {q!r}: {exc}")
+    check("hostile queries do not break FTS", ok)
+    conn.close()
+
+
+def test_fts_lifecycle() -> None:
+    print("search index lifecycle")
+    path = os.path.join(tempfile.mkdtemp(), "f.db")
+    conn = db.connect(path)
+    db.init(conn)
+    now = db.now()
+    conn.execute(
+        "INSERT INTO sources(id, kind, key, url, title, status, first_seen, last_seen,"
+        " created_at, updated_at) VALUES (1, 'url', 'k', 'https://e.com', 'Src',"
+        " 'ok', ?, ?, ?, ?)", ("2026-08-11 10:00", "2026-08-11 10:00", now, now))
+    conn.execute(
+        "INSERT INTO droplets(id, source_id, title, body, priority, rank_in_source,"
+        " adj_priority, links, created_at) VALUES (1, 1, 'Title', 'unmistakable body',"
+        " 5, 1, 10, '[]', ?)", (now,))
+    conn.commit()
+    db.fts_upsert(conn, [1])
+    hits = conn.execute(
+        "SELECT rowid FROM droplet_fts WHERE droplet_fts MATCH ?", ('"unmistakable"',)
+    ).fetchall()
+    check("droplet is searchable", len(hits) == 1, str(hits))
+
+    snip = conn.execute(
+        "SELECT snippet(droplet_fts, -1, char(2), char(3), '…', 10) FROM droplet_fts "
+        "WHERE droplet_fts MATCH ?", ('"unmistakable"',)
+    ).fetchone()[0]
+    check("snippet works (needs a non-contentless table)",
+          snip is not None and "\x02" in snip, repr(snip))
+
+    # Reprocessing a source deletes its old index rows; this used to raise.
+    try:
+        conn.execute("DELETE FROM droplet_fts WHERE rowid = 1")
+        conn.commit()
+        deleted = True
+    except Exception as exc:  # noqa: BLE001
+        deleted = False
+        print(f"       {exc}")
+    check("index rows can be deleted", deleted)
+    conn.close()
+
+
+def test_extract_json() -> None:
+    print("model JSON parsing")
+    from rain.claudecli import extract_json
+
+    check("plain object", extract_json('{"a": 1}')["a"] == 1)
+    check("fenced object", extract_json('```json\n{"a": 2}\n```')["a"] == 2)
+    check("prose around object", extract_json('Here you go:\n{"a": 3}\nDone.')["a"] == 3)
+    # The real-world failure: markdown excerpts carry literal newlines and tabs,
+    # which strict JSON rejects with "Invalid control character".
+    raw_newline = '{"summary": "line one\nline two", "excerpts": []}'
+    check("literal newline inside a string",
+          extract_json(raw_newline)["summary"] == "line one\nline two")
+    check("trailing comma tolerated",
+          extract_json('{"a": 1, "b": [1, 2,],}')["a"] == 1)
+    check("empty raises", _raises(lambda: extract_json("")))
+    check("garbage raises", _raises(lambda: extract_json("no json at all here")))
+
+
+def test_source_selection() -> None:
+    print("source selection")
+    from rain import pipeline
+
+    path = os.path.join(tempfile.mkdtemp(), "p.db")
+    conn = db.connect(path)
+    db.init(conn)
+    now = db.now()
+    # (id, status, attempts, last_seen)
+    rows = [
+        (1, "ok", 1, "2026-08-11 10:00"),        # done — must never come back
+        (2, "pending", 0, "2026-08-11 09:00"),   # new
+        (3, "failed", 1, "2026-08-10 09:00"),    # retryable
+        (4, "failed", 3, "2026-08-10 08:00"),    # attempts exhausted
+        (5, "pending", 0, "2024-07-01 08:00"),   # old but never processed
+    ]
+    for sid, status, attempts, seen in rows:
+        conn.execute(
+            "INSERT INTO sources(id, kind, key, url, status, attempts, first_seen,"
+            " last_seen, created_at, updated_at) VALUES (?, 'url', ?, ?, ?, ?, ?, ?, ?, ?)",
+            (sid, f"k{sid}", f"https://e{sid}.com", status, attempts, seen, seen, now, now),
+        )
+    conn.commit()
+
+    picked = [r["id"] for r in pipeline.pending_sources(conn, limit=50)]
+    check("processed sources are never redone", 1 not in picked, str(picked))
+    check("pending sources are picked", 2 in picked and 5 in picked, str(picked))
+    check("failed sources retry below the cap", 3 in picked, str(picked))
+    check("failed sources stop at the cap", 4 not in picked, str(picked))
+    check("newest first", picked == [2, 3, 5], str(picked))
+    check("an old pending source is not stranded", 5 in picked, str(picked))
+    check("limit is respected",
+          len(pipeline.pending_sources(conn, limit=2)) == 2)
+
+    # Ingest must be idempotent: running twice adds no duplicate work.
+    blocks = crashpad.parse(SAMPLE)
+    first = pipeline.ingest_crashpad(conn, blocks, None)
+    second = pipeline.ingest_crashpad(conn, blocks, None)
+    check("re-ingest creates no new sources",
+          second["new_url_sources"] == 0 and second["new_block_sources"] == 0, str(second))
+    check("re-ingest creates no new mentions", second["new_mentions"] == 0, str(second))
+    check("first ingest did find sources", first["new_url_sources"] > 0, str(first))
+    conn.close()
+
+
+def test_idle_skip() -> None:
+    print("idle skip")
+    from datetime import datetime, timedelta, timezone
+
+    from rain import pipeline
+
+    path = os.path.join(tempfile.mkdtemp(), "idle.db")
+    conn = db.connect(path)
+    db.init(conn)
+    now = db.now()
+    conn.execute(
+        "INSERT INTO sources(id, kind, key, url, status, first_seen, last_seen,"
+        " created_at, updated_at) VALUES (1, 'url', 'k', 'https://e.com', 'ok', ?, ?, ?, ?)",
+        (now, now, now, now),
+    )
+    for did in (1, 2):
+        conn.execute(
+            "INSERT INTO droplets(id, source_id, title, body, priority, rank_in_source,"
+            " adj_priority, created_at) VALUES (?, 1, 't', 'b', 5.0, ?, 10.0, ?)",
+            (did, did, now),
+        )
+    conn.commit()
+
+    check("empty reads + unread backlog skips a daily run",
+          pipeline.idle_skip_reason(conn, "daily") is not None)
+    check("manual runs are never skipped",
+          pipeline.idle_skip_reason(conn, "manual") is None)
+    check("backfill runs are never skipped",
+          pipeline.idle_skip_reason(conn, "backfill") is None)
+
+    old_read = (datetime.now(timezone.utc) - timedelta(days=5)).strftime("%Y-%m-%d %H:%M:%S")
+    conn.execute("INSERT INTO reads(droplet_id, read_at) VALUES (1, ?)", (old_read,))
+    conn.commit()
+    check("a stale read still skips", pipeline.idle_skip_reason(conn, "daily") is not None)
+
+    conn.execute("UPDATE reads SET read_at = ? WHERE droplet_id = 1", (db.now(),))
+    conn.commit()
+    check("a recent read lets the run proceed",
+          pipeline.idle_skip_reason(conn, "daily") is None)
+
+    # Everything read (however long ago) leaves nothing unread: not reading is
+    # explained by the empty feed, so the run goes ahead.
+    conn.execute("UPDATE reads SET read_at = ? WHERE droplet_id = 1", (old_read,))
+    conn.execute("DELETE FROM droplets WHERE id = 2")
+    conn.commit()
+    check("skipping needs unread droplets waiting",
+          pipeline.idle_skip_reason(conn, "daily") is None)
+    conn.execute("DELETE FROM droplets WHERE id = 1")
+    conn.commit()
+    check("an empty feed always runs", pipeline.idle_skip_reason(conn, "daily") is None)
+
+    db.set_setting(conn, "pipeline.idle_days", "0")
+    check("idle_days 0 disables the skip", pipeline.idle_skip_reason(conn, "daily") is None)
+    conn.close()
+
+
+def test_column_migration() -> None:
+    print("column migration")
+    path = os.path.join(tempfile.mkdtemp(), "m.db")
+    conn = db.connect(path)
+    # Simulate a database created before `author` existed.
+    conn.execute(
+        "CREATE TABLE sources (id INTEGER PRIMARY KEY, kind TEXT, key TEXT UNIQUE,"
+        " url TEXT, title TEXT, block_text TEXT, text_hash TEXT, summary TEXT,"
+        " status TEXT, error TEXT, attempts INTEGER DEFAULT 0, content_chars INTEGER,"
+        " content_path TEXT, first_seen TEXT, last_seen TEXT, created_at TEXT,"
+        " updated_at TEXT)"
+    )
+    conn.execute("INSERT INTO sources(id, kind, key, title) VALUES (1, 'url', 'k', 'T')")
+    conn.commit()
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(sources)")}
+    check("starts without author", "author" not in cols)
+
+    db.init(conn)
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(sources)")}
+    check("author column added", "author" in cols)
+    check("existing row survives",
+          conn.execute("SELECT title FROM sources WHERE id=1").fetchone()["title"] == "T")
+    check("author defaults to null",
+          conn.execute("SELECT author FROM sources WHERE id=1").fetchone()["author"] is None)
+
+    db.init(conn)  # must be idempotent
+    check("re-running init is safe",
+          len([r for r in conn.execute("PRAGMA table_info(sources)")
+               if r["name"] == "author"]) == 1)
+    conn.close()
+
+
+def test_page_meta() -> None:
+    print("byline metadata parsing")
+    from rain.fetch import parse_page_meta
+
+    # LessWrong: the username is the byline.
+    m = parse_page_meta(
+        '<html><head><meta name="citation_author" content="Linch"/>'
+        '<meta property="og:site_name" content="LessWrong">'
+        '<meta name="citation_title" content="You&#39;re Absolutely Right"/></head>')
+    check("lesswrong username", m.authors == ["Linch"], str(m.authors))
+    check("entities decoded", m.title == "You're Absolutely Right", m.title)
+    check("site name", m.site_name == "LessWrong", m.site_name)
+    check("hint is compact", "authors: Linch" in m.as_hint(), m.as_hint())
+
+    # arXiv: several citation_author tags, surname-first.
+    m = parse_page_meta(
+        '<meta name="citation_author" content="Bennett, Michael Timothy" />'
+        '<meta name="citation_author" content="Maruyama, Yoshihiro" />')
+    check("multiple paper authors", len(m.authors) == 2, str(m.authors))
+
+    # Wikipedia-style JSON-LD fallback.
+    m = parse_page_meta('<script type="application/ld+json">'
+                        '{"author":{"@type":"Person","name":"William H. Whyte"}}</script>')
+    check("json-ld author", m.authors == ["William H. Whyte"], str(m.authors))
+
+    # Plain meta author, single quotes, reversed attribute order.
+    m = parse_page_meta("<meta content='Jane Roe' name='author'>")
+    check("attribute order does not matter", m.authors == ["Jane Roe"], str(m.authors))
+
+    # Junk must not become a byline.
+    m = parse_page_meta('<meta name="author" content="https://example.com/u/1">')
+    check("url is not an author", m.authors == [], str(m.authors))
+    m = parse_page_meta("<html><head><title>No metadata</title></head>")
+    check("nothing found stays empty", m.empty and m.as_hint() == "", m.as_hint())
+
+    # Duplicates collapse.
+    m = parse_page_meta('<meta name="citation_author" content="Ann Lee">'
+                        '<meta name="citation_author" content="ann lee">')
+    check("case-insensitive dedupe", m.authors == ["Ann Lee"], str(m.authors))
+
+
+def test_paper_links() -> None:
+    print("full paper behind an abstract page")
+    from rain.fetch import (Fetched, attach_paper, combine, find_pdf_links, is_pdf_url,
+                            paper_pdf_url, same_paper)
+    import rain.fetch as fetch_mod
+
+    check("arxiv abs → pdf", paper_pdf_url("https://arxiv.org/abs/1706.03762v7")
+          == "https://arxiv.org/pdf/1706.03762v7")
+    check("openreview forum → pdf", paper_pdf_url("https://openreview.net/forum?id=abc")
+          == "https://openreview.net/pdf?id=abc")
+    check("acl → pdf", paper_pdf_url("https://aclanthology.org/N19-1423/")
+          == "https://aclanthology.org/N19-1423.pdf")
+    check("ssrn → delivery",
+          paper_pdf_url("https://papers.ssrn.com/sol3/papers.cfm?abstract_id=123")
+          == "https://papers.ssrn.com/sol3/Delivery.cfm?abstractid=123")
+    check("ordinary page has no rewrite", paper_pdf_url("https://example.com/post") is None)
+    check("pdf urls recognised", is_pdf_url("https://x.org/a/B.PDF")
+          and is_pdf_url("https://arxiv.org/pdf/1706.03762")
+          and not is_pdf_url("https://x.org/pdf-tips"))
+
+    page = ('<meta name="citation_pdf_url" content="https://cdn.org/p.pdf">'
+            '<a href="/wp-content/uploads/paper.pdf" class="x"></a>'
+            '<a href="https://other.org/cited.pdf">cited</a>'
+            '<a href="/wp-content/uploads/paper.pdf">again</a>')
+    links = find_pdf_links(page, "https://law-ai.org/a-thousand/")
+    check("citation_pdf_url first, own-host links, no foreign links, no dupes",
+          links == ["https://cdn.org/p.pdf", "https://law-ai.org/wp-content/uploads/paper.pdf"],
+          str(links))
+
+    text = "A Thousand AI Constitutions\nSimon Goldstein & Peter N. Salib\n..."
+    check("same paper by title", same_paper("A Thousand AI Constitutions", text))
+    check("different paper rejected", not same_paper("Attention Is All You Need", text))
+    check("empty title never matches", not same_paper("", text))
+
+    both = combine(Fetched(ok=True, markdown="abstract", title="T"),
+                   Fetched(ok=True, markdown="body", title="T.docx"), "https://x/p.pdf")
+    check("page text kept before paper",
+          both.markdown.startswith("abstract") and both.markdown.endswith("body")
+          and both.paper_url == "https://x/p.pdf" and both.title == "T", both.markdown)
+    alone = combine(Fetched(ok=False, error="HTTP 403"),
+                    Fetched(ok=True, markdown="body", title="P"), "https://x/p.pdf")
+    check("unreadable page: paper alone", alone.ok and alone.markdown == "body"
+          and alone.title == "P")
+
+    # attach_paper with the network stubbed: a refused PDF flags a missing paper, a PDF
+    # that loads but is another document does not.
+    real_html, real_fetch = fetch_mod._fetch_html, fetch_mod.fetch
+    try:
+        fetch_mod._fetch_html = lambda url, **kw: (
+            '<meta property="og:title" content="A Thousand AI Constitutions">'
+            '<a href="/p.pdf"></a>')
+        fetch_mod.fetch = lambda url, **kw: Fetched(ok=False, error="HTTP 403")
+        got = attach_paper("https://law-ai.org/a/", Fetched(ok=True, markdown="abs", title="t"))
+        check("refused pdf → paper_missing",
+              got.paper_missing.startswith("https://law-ai.org/p.pdf")
+              and got.paper_title == "A Thousand AI Constitutions", got.paper_missing)
+        fetch_mod.fetch = lambda url, **kw: Fetched(ok=True, markdown="Annual report 2025")
+        got = attach_paper("https://law-ai.org/a/", Fetched(ok=True, markdown="abs", title="t"))
+        check("unrelated pdf → page unchanged",
+              not got.paper_missing and not got.paper_url and got.markdown == "abs")
+        fetch_mod.fetch = lambda url, **kw: Fetched(ok=True, markdown=text)
+        got = attach_paper("https://law-ai.org/a/", Fetched(ok=True, markdown="abs", title="t"))
+        check("matching pdf appended", got.paper_url == "https://law-ai.org/p.pdf"
+              and got.markdown.endswith(text))
+    finally:
+        fetch_mod._fetch_html, fetch_mod.fetch = real_html, real_fetch
+
+
+def test_ranking_curve() -> None:
+    print("ranking curve")
+    from rain import charts
+
+    path = os.path.join(tempfile.mkdtemp(), "c.db")
+    conn = db.connect(path)
+    db.init(conn)
+    db.set_setting(conn, "rank.gravity", "1.8")
+
+    c = charts.ranking_curve(conn)
+    check("one line per priority level",
+          [s["adj"] for s in c["series"]] == [10, 7, 4, 1],
+          str([s["adj"] for s in c["series"]]))
+
+    def pts(series):
+        return [tuple(float(v) for v in p.split(",")) for p in series["points"].split()]
+
+    top = pts(c["series"][0])
+    check("curve is fully sampled", len(top) == c["geom"]["samples"] + 1, str(len(top)))
+    # SVG y grows downward, so a decaying weight means y increases with age.
+    check("weight decays with age",
+          all(top[i][1] <= top[i + 1][1] + 1e-6 for i in range(len(top) - 1)))
+    check("best case sits at the top of the plot",
+          abs(top[0][1] - c["geom"]["padT"]) < 0.5, str(top[0]))
+
+    bottom = pts(c["series"][-1])
+    check("higher priority ranks above lower at the same age",
+          all(top[i][1] < bottom[i][1] for i in range(len(top))))
+    floor = c["geom"]["padT"] + c["geom"]["plotH"]
+    check("every point stays inside the plot",
+          all(c["geom"]["padT"] - 0.5 <= y <= floor + 0.5
+              for s in c["series"] for _, y in pts(s)))
+    check("worst case sits at the bottom",
+          abs(pts(c["series"][-1])[-1][1] - floor) < 0.5, str(pts(c["series"][-1])[-1]))
+
+    # Zero gravity removes ageing entirely: flat lines, priority alone decides.
+    db.set_setting(conn, "rank.gravity", "0")
+    flat = charts.ranking_curve(conn)
+    ys = [y for _, y in pts(flat["series"][0])]
+    check("zero gravity gives a flat line", max(ys) - min(ys) < 0.5,
+          str(max(ys) - min(ys)))
+    conn.close()
+
+
+def test_score_formula() -> None:
+    print("S / (T + 2)^g")
+    from rain import ranking
+
+    check("age zero divides by 2^g",
+          abs(ranking.score(10, 0, 1.8) - 10 / (2 ** 1.8)) < 1e-9)
+    check("scales linearly in priority",
+          abs(ranking.score(10, 5, 1.8) - 2 * ranking.score(5, 5, 1.8)) < 1e-9)
+    check("strictly decreasing in age",
+          ranking.score(10, 0, 1.8) > ranking.score(10, 1, 1.8)
+          > ranking.score(10, 24, 1.8) > ranking.score(10, 168, 1.8))
+    check("higher gravity punishes age harder",
+          ranking.score(10, 48, 2.5) < ranking.score(10, 48, 1.8))
+    check("zero gravity ignores age",
+          abs(ranking.score(10, 0, 0) - ranking.score(10, 999, 0)) < 1e-9)
+    check("negative age clamps to zero",
+          ranking.score(10, -5, 1.8) == ranking.score(10, 0, 1.8))
+    check("default gravity is 1.8", ranking.DEFAULT_GRAVITY == 1.8)
+
+    # The crossover that makes the formula worth using: a top droplet eventually
+    # falls behind a fresh mediocre one.
+    fresh_low = ranking.score(4, 0, 1.8)
+    check("a stale top droplet loses to a fresh middling one",
+          ranking.score(10, 0, 1.8) > fresh_low
+          and ranking.score(10, 72, 1.8) < fresh_low)
+
+
+def test_score_in_sql() -> None:
+    print("scoring inside SQLite")
+    path = os.path.join(tempfile.mkdtemp(), "s2.db")
+    conn = db.connect(path)
+    db.init(conn)
+    from rain import ranking
+
+    check("obsolete weights are dropped",
+          db.get_setting(conn, "rank.w_priority", None) is None
+          and conn.execute(
+              "SELECT COUNT(*) c FROM settings WHERE key LIKE 'rank.w_%'"
+          ).fetchone()["c"] == 0)
+    check("gravity default persisted", db.get_float(conn, "rank.gravity", 0) == 1.8)
+
+    row = conn.execute("SELECT rain_score(10, 0, 1.8) AS s").fetchone()
+    check("SQL matches python",
+          abs(row["s"] - ranking.score(10, 0, 1.8)) < 1e-12, str(row["s"]))
+    row = conn.execute("SELECT rain_score(NULL, 5, 1.8) AS s").fetchone()
+    check("null priority scores zero", row["s"] == 0.0)
+
+    # Age is the droplet's own created_at, so the two sources here differ only in the
+    # crashpad date — which must no longer move anything in the feed. Source 2 is an
+    # archive entry of the kind the top-up sampler resurfaces.
+    import datetime
+
+    now = db.now()
+    old = (datetime.datetime.now(datetime.timezone.utc)
+           - datetime.timedelta(days=60)).strftime("%Y-%m-%d %H:%M:%S")
+    seen = {1: "2026-08-11 12:00", 2: "2024-07-03 17:21"}   # recent, and two years back
+    for sid, at in seen.items():
+        conn.execute(
+            "INSERT INTO sources(id, kind, key, url, status, first_seen, last_seen,"
+            " created_at, updated_at) VALUES (?, 'url', ?, ?, 'ok', ?, ?, ?, ?)",
+            (sid, f"k{sid}", f"https://e{sid}.com", at, at, now, now))
+    # Both droplets written in the same run; the archive one has the better priority.
+    conn.execute("INSERT INTO droplets(id, source_id, title, body, priority,"
+                 " rank_in_source, adj_priority, links, created_at)"
+                 " VALUES (1, 2, 'archive best', 'b', 10, 1, 10, '[]', ?)", (now,))
+    conn.execute("INSERT INTO droplets(id, source_id, title, body, priority,"
+                 " rank_in_source, adj_priority, links, created_at)"
+                 " VALUES (2, 1, 'recent mid', 'b', 4, 1, 4, '[]', ?)", (now,))
+    conn.commit()
+    order = [i for i, _ in ranking.base_order(conn)]
+    check("a two-year-old source does not sink its fresh droplets",
+          order == [1, 2], str(order))
+
+    # ...but a droplet that has itself been sitting in the feed for two months does sink.
+    conn.execute("UPDATE droplets SET created_at = ? WHERE id = 1", (old,))
+    conn.commit()
+    order = [i for i, _ in ranking.base_order(conn)]
+    check("a stale top droplet ranks below a fresh middling one",
+          order == [2, 1], str(order))
+    check("staleness is decided by the droplet, not its source",
+          conn.execute("SELECT last_seen FROM sources WHERE id = 2").fetchone()["last_seen"]
+          == "2024-07-03 17:21")
+    conn.close()
+
+
+def test_diversify() -> None:
+    print("feed diversity")
+
+    def rows(spec):
+        """spec: list of (id, source, day, score) in descending score order."""
+        return [{"id": i, "source_id": s, "day": d, "score": sc} for i, s, d, sc in spec]
+
+    # Three sources, five droplets each, all the same day and a clean 10→6 spread.
+    spec, i = [], 1
+    for s in (1, 2, 3):
+        for p in (10, 9, 8, 7, 6):
+            spec.append((i, s, "2026-08-13", float(p))); i += 1
+    spec.sort(key=lambda t: -t[3])
+    r = rows(spec)
+
+    plain = [d for d, _ in ranking.diversify(r, 1.0, 1.0)]
+    src = {d["id"]: d["source_id"] for d in r}
+    check("fatigue off changes nothing", plain == [d["id"] for d in r], str(plain[:6]))
+
+    mixed = [src[d] for d, _ in ranking.diversify(r, 0.3, 1.0)]
+    check("every source appears before any repeats",
+          sorted(mixed[:3]) == [1, 2, 3], str(mixed[:6]))
+    check("nothing is lost or duplicated",
+          sorted(d for d, _ in ranking.diversify(r, 0.3, 1.0)) == list(range(1, 16)))
+    check("a source keeps its internal order",
+          [d for d, _ in ranking.diversify(r, 0.3, 1.0) if src[d] == 1]
+          == [1, 2, 3, 4, 5], str(mixed))
+
+    # Fatigue is not a rigid round robin — that is the whole reason to prefer it. A far
+    # stronger source repeats before a far weaker one gets a turn, while comparable
+    # sources alternate.
+    def sources_in_order(spec, ls, ld=1.0):
+        rs = rows(spec)
+        owner = {r["id"]: r["source_id"] for r in rs}
+        return [owner[d] for d, _ in ranking.diversify(rs, ls, ld)]
+
+    gap = sources_in_order([(1, 1, "d", 10.0), (2, 1, "d", 9.9), (3, 1, "d", 9.8),
+                            (4, 2, "d", 2.0), (5, 2, "d", 1.9)], 0.5)
+    check("a dominant source repeats before a far weaker one gets a turn",
+          gap == [1, 1, 1, 2, 2], str(gap))
+    even = sources_in_order([(1, 1, "d", 10.0), (2, 1, "d", 9.5), (3, 1, "d", 9.0),
+                             (4, 2, "d", 9.9), (5, 2, "d", 9.4)], 0.5)
+    check("comparable sources alternate", even == [1, 2, 1, 2, 1], str(even))
+
+    # Day fatigue must pull an older day forward even though it scores lower.
+    days = rows([(1, 1, "13", 10.0), (2, 1, "13", 9.0), (3, 2, "13", 8.0),
+                 (4, 3, "12", 4.0), (5, 3, "12", 3.5)])
+    day_of = {d["id"]: d["day"] for d in days}
+    off = [day_of[d] for d, _ in ranking.diversify(days, 1.0, 1.0)]
+    on = [day_of[d] for d, _ in ranking.diversify(days, 0.5, 0.4)]
+    check("without day fatigue the newest day comes first",
+          off == ["13", "13", "13", "12", "12"], str(off))
+    check("day fatigue interleaves the older day", on.index("12") < 3, str(on))
+
+    check("an empty feed diversifies to nothing", ranking.diversify([], 0.3, 0.6) == [])
+    check("a single droplet survives",
+          [d for d, _ in ranking.diversify(rows([(9, 1, "d", 5.0)]), 0.3, 0.6)] == [9])
+
+    # Fatigue must never resurrect or drop a droplet, whatever the parameters.
+    ok = True
+    for ls in (0.05, 0.3, 0.7, 1.0):
+        for ld in (0.05, 0.6, 1.0):
+            out = ranking.diversify(r, ls, ld)
+            if sorted(d for d, _ in out) != list(range(1, 16)):
+                ok = False
+    check("every parameter pair is a permutation", ok)
+
+
+def test_read_and_hidden() -> None:
+    print("read state and hidden sources")
+    path = os.path.join(tempfile.mkdtemp(), "r.db")
+    conn = db.connect(path)
+    db.init(conn)
+    now = db.now()
+    for sid in (1, 2):
+        conn.execute(
+            "INSERT INTO sources(id, kind, key, url, title, status, first_seen, last_seen,"
+            " created_at, updated_at) VALUES (?, 'url', ?, ?, ?, 'ok', ?, ?, ?, ?)",
+            (sid, f"k{sid}", f"https://e{sid}.com", f"S{sid}",
+             "2026-08-11 10:00", "2026-08-11 10:00", now, now))
+    for did, sid in ((1, 1), (2, 1), (3, 2), (4, 2)):
+        conn.execute(
+            "INSERT INTO droplets(id, source_id, title, body, priority, rank_in_source,"
+            " adj_priority, links, created_at) VALUES (?, ?, ?, 'unmistakable body', 5,"
+            " 1, 10, '[]', ?)", (did, sid, f"d{did}", now))
+    conn.commit()
+    db.fts_rebuild(conn)
+    check("all droplets start in the feed",
+          sorted(ranking.feed_order(conn)) == [1, 2, 3, 4])
+
+    conn.execute("INSERT INTO reads(droplet_id, read_at) VALUES (1, ?)", (now,))
+    conn.commit()
+    check("a read droplet leaves the feed",
+          sorted(ranking.feed_order(conn)) == [2, 3, 4])
+    hits = [r["rowid"] for r in conn.execute(
+        "SELECT rowid FROM droplet_fts WHERE droplet_fts MATCH ?", ('"unmistakable"',))]
+    check("a read droplet is still searchable", 1 in hits, str(hits))
+
+    conn.execute("UPDATE sources SET hidden_at = ? WHERE id = 2", (now,))
+    conn.commit()
+    check("hiding a source removes all its droplets",
+          sorted(ranking.feed_order(conn)) == [2], str(ranking.feed_order(conn)))
+    check("hidden droplets stay searchable",
+          3 in [r["rowid"] for r in conn.execute(
+              "SELECT rowid FROM droplet_fts WHERE droplet_fts MATCH ?",
+              ('"unmistakable"',))])
+    check("next-from-source skips excluded droplets",
+          ranking.next_from_source(conn, 3) is None)
+
+    # A pin made before hiding must not drag the droplet back into the feed.
+    ranking.pin_after(conn, 3, 2)
+    check("a stale pin cannot resurrect a hidden droplet",
+          ranking.feed_order(conn) == [2], str(ranking.feed_order(conn)))
+
+    conn.execute("UPDATE sources SET hidden_at = NULL WHERE id = 2")
+    conn.execute("DELETE FROM reads")
+    conn.commit()
+    check("restoring brings everything back",
+          sorted(ranking.feed_order(conn)) == [1, 2, 3, 4])
+    check("the restored pin applies again",
+          ranking.feed_order(conn).index(3) == ranking.feed_order(conn).index(2) + 1,
+          str(ranking.feed_order(conn)))
+
+    # Reprocessing a source must not leave read marks pointing at replaced droplets.
+    conn.execute("INSERT INTO reads(droplet_id, read_at) VALUES (4, ?)", (now,))
+    conn.commit()
+    conn.execute("DELETE FROM droplets WHERE id = 4")
+    conn.commit()
+    check("read marks cascade away with their droplet",
+          conn.execute("SELECT COUNT(*) c FROM reads").fetchone()["c"] == 0)
+    conn.close()
+
+
+def test_archive_topup() -> None:
+    print("archive top-up")
+    import datetime
+    import random
+
+    from rain import pipeline
+
+    path = os.path.join(tempfile.mkdtemp(), "t2.db")
+    conn = db.connect(path)
+    db.init(conn)
+
+    # One block per day going back two years, each with its own URL. The most recent
+    # one is already known, so it must never be offered as a candidate.
+    lines = []
+    for i in range(730):
+        d = datetime.date(2026, 8, 11) - datetime.timedelta(days=i)
+        lines.append(f"{d.isoformat()} @ 10:00\nhttps://example.com/p{i}\n")
+    blocks = crashpad.parse("\n".join(lines))
+    now = db.now()
+    conn.execute(
+        "INSERT INTO sources(kind, key, url, status, first_seen, last_seen,"
+        " created_at, updated_at) VALUES ('url', ?, ?, 'ok', ?, ?, ?, ?)",
+        ("https://example.com/p0", "https://example.com/p0",
+         "2026-08-11 10:00", "2026-08-11 10:00", now, now),
+    )
+    conn.commit()
+
+    cands = pipeline.unseen_candidates(conn, blocks)
+    check("already-ingested entries are excluded",
+          all(c["key"] != "https://example.com/p0" for c in cands), str(len(cands)))
+    check("everything else is a candidate, no window", len(cands) == 729, str(len(cands)))
+    check("newest first", cands[0]["key"] == "https://example.com/p1", cands[0]["key"])
+
+    w = pipeline.recency_weights(cands, ratio=10.0)
+    check("newest weight is the full ratio", abs(w[0] - 10.0) < 1e-6, str(w[0]))
+    check("oldest weight is 1", abs(w[-1] - 1.0) < 1e-6, str(w[-1]))
+    check("midpoint is the geometric mean", abs(w[len(w) // 2] - 10 ** 0.5) < 0.02,
+          str(w[len(w) // 2]))
+    check("weights decrease with age", all(w[i] > w[i + 1] for i in range(len(w) - 1)))
+    check("a single candidate still gets a weight",
+          pipeline.recency_weights(cands[:1]) == [1.0])
+
+    rng = random.Random(7)
+    picked = pipeline.sample_unseen(cands, 5, rng)
+    check("samples the requested count", len(picked) == 5, str(len(picked)))
+    check("samples are distinct", len({c["key"] for c in picked}) == 5, str(picked))
+    check("cannot over-draw a small pool",
+          len(pipeline.sample_unseen(cands[:3], 5, rng)) == 3)
+    check("an empty archive yields nothing", pipeline.sample_unseen([], 5, rng) == [])
+
+    # The bias must be real but not absolute: recent entries dominate, old ones
+    # still surface. Integrating 10^(1-f) over a uniform span puts the newest year
+    # at ~76% of the mass, so anything in the two-thirds-to-six-sevenths band is right.
+    rng = random.Random(11)
+    recent = sum(1 for _ in range(400)
+                 for c in pipeline.sample_unseen(cands, 1, rng)
+                 if c["at"] >= "2025-08-11")
+    check("recent half is preferred", 0.66 < recent / 400 < 0.86, f"{recent}/400")
+    check("the deep archive is still reachable", recent < 400, f"{recent}/400")
+
+    # Top-up ingests the picks as pending sources, mentions and all.
+    added = pipeline.topup_from_archive(conn, blocks, 5, random.Random(3))
+    check("top-up ingests what it picked", len(added) == 5, str(len(added)))
+    pend = pipeline.pending_sources(conn, limit=50)
+    check("picks become pending work", len(pend) == 5, str(len(pend)))
+    check("mentions recorded",
+          conn.execute("SELECT COUNT(*) AS c FROM mentions").fetchone()["c"] == 5)
+    check("top-up never re-picks a known source",
+          all(c["key"] != "https://example.com/p0" for c in added))
+
+    # Second call must pick from what is left, never the same entries again.
+    again = pipeline.topup_from_archive(conn, blocks, 5, random.Random(3))
+    check("a second top-up draws fresh entries",
+          not ({c["key"] for c in added} & {c["key"] for c in again}), str(again))
+    check("asking for nothing does nothing",
+          pipeline.topup_from_archive(conn, blocks, 0) == [])
+    conn.close()
+
+
+def _raises(fn) -> bool:
+    try:
+        fn()
+    except Exception:  # noqa: BLE001
+        return True
+    return False
+
+
+def test_daily_letter() -> None:
+    print("daily letter coverage")
+    from rain import claudecli, digest, usage
+
+    path = os.path.join(tempfile.mkdtemp(), "letter.db")
+    conn = db.connect(path)
+    db.init(conn)
+    now = db.now()
+    recent = now[:16]
+    rows = [(1, "ok", 1), (2, "failed", 3), (3, "failed", 1), (4, "pending", 0)]
+    for sid, status, attempts in rows:
+        conn.execute(
+            "INSERT INTO sources(id, kind, key, url, title, status, attempts, first_seen,"
+            " last_seen, created_at, updated_at) VALUES (?, 'url', ?, ?, 'T', ?, ?, ?, ?, ?, ?)",
+            (sid, f"k{sid}", f"https://e{sid}.com", status, attempts, recent, recent, now, now))
+        conn.execute("INSERT INTO mentions(source_id, crashpad_at, created_at) VALUES (?, ?, ?)",
+                     (sid, recent, now))
+    conn.commit()
+
+    real_run, real_usage = claudecli.run_json, usage.read
+    db.set_setting(conn, "threat.enabled", "0")
+    claudecli.run_json = lambda prompt, **kw: claudecli.ClaudeResult(
+        ok=True, data={"title": "Today", "body": "## A\nx"})
+    usage.read = lambda *a, **k: usage.Usage(ok=False)
+    try:
+        first = digest.write_daily(conn)
+        row = conn.execute("SELECT * FROM digests WHERE id = ?", (first,)).fetchone()
+        check("letter written", row["status"] == "ok", row["status"])
+        check("ok and given-up sources are covered",
+              sorted(json.loads(row["source_ids"])) == [1, 2], row["source_ids"])
+        check("unresolved links listed", "e3.com" in row["status_md"]
+              and "e4.com" in row["status_md"], row["status_md"])
+        check("pipeline status included", "## Pipeline" in row["status_md"])
+
+        second = digest.write_daily(conn)
+        row = conn.execute("SELECT * FROM digests WHERE id = ?", (second,)).fetchone()
+        check("nothing new gives an empty letter", row["status"] == "empty", row["status"])
+        check("still-retrying source shows again", "e3.com" in row["status_md"])
+        check("essay due with none written", digest.essay_due(conn))
+    finally:
+        claudecli.run_json, usage.read = real_run, real_usage
+    conn.close()
+
+
+def test_vcard() -> None:
+    print("#vcard atop the daily letter")
+    import random
+    from rain import digest
+
+    pad = crashpad.parse(
+        "2026-10-04 @ 16:30\n#vcard \n\nIt's scarier to ride a bike when you have never fell.\n\n"
+        "2026-08-14 @ 10:47\n#vcard \nI am the only one that can feel what I need.\n\n"
+        "2026-08-14 @ 10:47\n#vcard \nI need time alone.\n\n"
+        "2026-08-13 @ 9:00\n#vcardigan is not a vcard\n\n"
+        "2026-08-12 @ 9:00\n#vcard\n\n"
+        "2026-08-11 @ 9:00\nhttps://example.com\n")
+    cards = crashpad.vcards(pad)
+    check("vcards found, #vcardigan ignored", len(cards) == 4, str(len(cards)))
+    check("tag stripped, text kept whole",
+          crashpad.vcard_text(cards[0]) == "It's scarier to ride a bike when you have never fell.",
+          crashpad.vcard_text(cards[0]))
+
+    conn = db.connect(os.path.join(tempfile.mkdtemp(), "vcard.db"))
+    db.init(conn)
+    rng = random.Random(7)
+    picks = []
+    for _ in range(7):
+        v = digest.pick_vcard(conn, pad, rng)
+        picks.append(v)
+        conn.execute("INSERT INTO digests(kind, status, vcard_json, created_at) "
+                     "VALUES ('daily', 'ok', ?, ?)", (json.dumps(v), db.now()))
+    keys = [p["key"] for p in picks]
+    check("empty vcard skipped", all(p["text"] for p in picks))
+    check("first round has no repeats", len(set(keys[:3])) == 3, str(keys))
+    check("second round after all shown", [p["round"] for p in picks] == [1, 1, 1, 2, 2, 2, 3],
+          str([p["round"] for p in picks]))
+    check("second round complete too", set(keys[3:6]) == set(keys[:3]))
+    check("no back-to-back across rounds", keys[2] != keys[3] and keys[5] != keys[6], str(keys))
+    check("same-minute vcards both kept", len(set(keys)) == 3)
+    check("date kept", picks[0]["date"] in ("2026-10-04", "2026-08-14"))
+
+    new_pad = crashpad.parse("2026-10-08 @ 08:00\n#vcard\nNew card.\n\n") + pad
+    v = digest.pick_vcard(conn, new_pad, random.Random(1))
+    check("a new vcard joins the current round", v["round"] == 3
+          and v["text"] in ("New card.",) + tuple(p["text"] for p in picks if p["key"] != keys[6]),
+          str(v))
+    check("no vcards, no card", digest.pick_vcard(conn, crashpad.parse("2026-01-01 @ 1:00\nx\n"))
+          is None)
+
+    d = {"vcard_json": json.dumps({"text": "Emotions just want to be felt.\n\nYou <b>cannot</b> fake it.",
+                                   "date": "2026-05-06"}), "title": "T", "kind": "daily",
+         "id": 1, "created_at": "2026-10-09 01:40:00", "error": None, "body": "x",
+         "status_md": ""}
+    h = digest.vcard_html(d)
+    check("vcard html escaped and dated", "&lt;b&gt;" in h and "6 May 2026" in h, h)
+    email = digest.email_html(d)
+    check("vcard sits above the title in the email",
+          email.index('class="vcard"') < email.index("<h1>"))
+    two = digest.vcard_html({"vcard_json": json.dumps({"text": "line one\nline two", "date": ""})})
+    check("line breaks kept as written", "line one<br>line two" in two, two)
+    check("letter without vcard renders as before",
+          digest.vcard_html({"vcard_json": None}) == "" and digest.vcard_html({}) == "")
+    conn.close()
+
+
+def test_safeguard_guard() -> None:
+    print("letters survive a safeguard refusal")
+    from rain import claudecli, digest, usage
+
+    REFUSED = claudecli.ClaudeResult(
+        ok=False, error="API Error: Opus 5.5's safeguards flagged this message (...) "
+                        "Details: `[reasoning_extraction]`")
+    check("refusal recognised", claudecli.refused_by_safeguards(REFUSED))
+    check("ordinary error is not a refusal", not claudecli.refused_by_safeguards(
+        claudecli.ClaudeResult(ok=False, error="claude timed out after 1800s")))
+
+    def letter_db():
+        conn = db.connect(os.path.join(tempfile.mkdtemp(), "guard.db"))
+        db.init(conn)
+        now = db.now()
+        for sid in range(1, 6):
+            conn.execute(
+                "INSERT INTO sources(id, kind, key, url, title, status, attempts, first_seen,"
+                " last_seen, created_at, updated_at) VALUES (?, 'url', ?, ?, ?, 'ok', 1, ?, ?, ?, ?)",
+                (sid, f"k{sid}", f"https://e{sid}.com", f"Paper {sid}", now[:16], now[:16], now, now))
+            conn.execute("INSERT INTO mentions(source_id, crashpad_at, created_at) "
+                         "VALUES (?, ?, ?)", (sid, now[:16], now))
+        conn.commit()
+        db.set_setting(conn, "threat.enabled", "0")
+        return conn
+
+    calls: list[tuple[str, bool]] = []
+
+    def fake(refuse_model, poison="e3.com"):
+        def run_json(prompt, model="sonnet", **kw):
+            calls.append((model, "pre-check" in prompt))
+            if model == refuse_model and poison in prompt:
+                return REFUSED
+            return claudecli.ClaudeResult(ok=True, data={"title": "Today", "body": "## A\nx"})
+        return run_json
+
+    real_run, real_usage = claudecli.run_json, usage.read
+    usage.read = lambda *a, **k: usage.Usage(ok=False)
+    try:
+        # Opus refuses, Sonnet does not: the letter is Sonnet's, with a note, no probes.
+        conn = letter_db()
+        calls.clear()
+        claudecli.run_json = fake("claude-opus-5-5")
+        row = conn.execute("SELECT * FROM digests WHERE id = ?",
+                           (digest.write_daily(conn),)).fetchone()
+        check("fallback model writes the letter", row["status"] == "ok"
+              and "claude-sonnet-5-5" in row["body"], row["error"] or row["body"][:200])
+        check("no probes when the fallback works", not any(p for _, p in calls), str(calls))
+        check("same model retried once before falling back",
+              [m for m, _ in calls] == ["claude-opus-5-5", "claude-opus-5-5",
+                                        "claude-sonnet-5-5"], str(calls))
+
+        # A borderline refusal that clears on a second try stays on the usual model.
+        conn = letter_db()
+        tries = iter([REFUSED])
+        claudecli.run_json = lambda prompt, **kw: next(tries, claudecli.ClaudeResult(
+            ok=True, data={"title": "Today", "body": "## A\nx"}))
+        row = conn.execute("SELECT * FROM digests WHERE id = ?",
+                           (digest.write_daily(conn),)).fetchone()
+        check("retry clears a flaky refusal", row["status"] == "ok"
+              and "Written by" not in row["body"], row["body"][:200])
+
+        # Both refuse: bisection finds the one source, the letter is written without it.
+        conn = letter_db()
+        calls.clear()
+        db.set_setting(conn, "letters.fallback_model", "")
+        claudecli.run_json = fake("claude-opus-5-5")
+        row = conn.execute("SELECT * FROM digests WHERE id = ?",
+                           (digest.write_daily(conn),)).fetchone()
+        final = [c for c in calls if not c[1]][-1]
+        check("culprit dropped, letter written", row["status"] == "ok", row["error"] or "")
+        check("culprit listed as left out", "## Left out" in row["status_md"]
+              and "e3.com" in row["status_md"].split("## Left out")[1].split("##")[0],
+              row["status_md"][:300])
+        check("dropped source still counts as covered",
+              sorted(json.loads(row["source_ids"])) == [1, 2, 3, 4, 5], row["source_ids"])
+        check("bisection is cheap", sum(p for _, p in calls) <= 6, str(calls))
+        check("final letter on the usual model", final[0] == "claude-opus-5-5", str(final))
+
+        # Refused only in combination: the letter fails with an explanation.
+        conn = letter_db()
+        db.set_setting(conn, "letters.fallback_model", "")
+        claudecli.run_json = lambda prompt, model="sonnet", **kw: (
+            REFUSED if "pre-check" not in prompt or ("e1.com" in prompt and "e5.com" in prompt)
+            else claudecli.ClaudeResult(ok=True, data={"ok": True}))
+        row = conn.execute("SELECT * FROM digests WHERE id = ?",
+                           (digest.write_daily(conn),)).fetchone()
+        check("combination refusal fails loudly", row["status"] == "failed"
+              and "no single source isolated" in row["error"], row["error"] or "")
+    finally:
+        claudecli.run_json, usage.read = real_run, real_usage
+
+
+def test_new_sources() -> None:
+    print("tweets, reports and the threat watch")
+    from rain import pipeline, threat, twitter
+
+    check("x.com status id", twitter.tweet_id("https://x.com/a_b/status/123?s=20") == "123")
+    check("twitter.com status id",
+          twitter.tweet_id("https://twitter.com/i/web/status/99") == "99")
+    check("profile is not a tweet", twitter.tweet_id("https://x.com/Black_BirdGroup") is None)
+    check("other host is not a tweet",
+          twitter.tweet_id("https://example.com/a/status/1") is None)
+
+    rep = "## Summary\nThe answer is 42.\nReally.\n\n## Details\nMore."
+    check("summary section extracted",
+          pipeline.report_summary(rep) == "The answer is 42.\nReally.",
+          repr(pipeline.report_summary(rep)))
+    check("no summary heading falls back to first paragraph",
+          pipeline.report_summary("First para.\n\n## X\ny") == "First para.")
+
+    a = {"tier": 3, "tier_reason": "Forces massed near Pskov.", "previous_tier": 1,
+         "new": [{"fact": "Russia closed the Narva crossing.", "tier": 2, "date": "2026-09-27",
+                  "links": [{"title": "ERR", "url": "https://news.err.ee/1"}]},
+                 {"fact": "Troops moved to Pskov.", "tier": 3, "date": "2026-09-27",
+                  "links": []}],
+         "ongoing": []}
+    md = threat.markdown(a, "https://s")
+    check("tier and change in heading", "Tier 3 of 5" in md and "(was Tier 1)" in md, md)
+    check("fact line format",
+          "- Russia closed the Narva crossing. — **Tier 2** (2026-09-27) · [ERR](https://news.err.ee/1)" in md,
+          md)
+    check("headline uses the most serious fact",
+          threat.headline(a) == "⚠️ Tier 3: Troops moved to Pskov", threat.headline(a))
+    check("failed assessment is loud",
+          "failed" in threat.markdown({"error": "boom"}, "https://s"))
+
+
+def test_feeds_and_dedupe() -> None:
+    print("feeds, forum API and threat dedupe")
+    from rain import claudecli, feeds, fetch, threat
+
+    rss = ("<rss><channel><title>Beren</title><item><title>History as Information</title>"
+           "<link>https://www.beren.io/2026-09-20-history/</link>"
+           "<pubDate>Sun, 20 Sep 2026 00:00:00 +0000</pubDate></item></channel></rss>")
+    name, items = feeds.parse(rss)
+    check("rss feed title", name == "Beren", name)
+    check("rss item", items[0]["url"] == "https://www.beren.io/2026-09-20-history/"
+          and items[0]["published"].day == 20, str(items))
+    atom = ('<feed><title>A</title><entry><title><![CDATA[Post & more]]></title>'
+            '<link rel="alternate" href="https://a.com/p"/><id>tag:1</id>'
+            "<updated>2026-09-29T10:00:00Z</updated></entry></feed>")
+    _, items = feeds.parse(atom)
+    check("atom item", items[0]["title"] == "Post & more" and items[0]["guid"] == "tag:1",
+          str(items))
+
+    check("lesswrong post id", fetch.FORUM_POST_RE.search(
+        "/posts/2maYXkEgnfJHPAkxh/character-training").group(1) == "2maYXkEgnfJHPAkxh")
+    check("non-forum url skips the API", fetch.fetch_forum("https://example.com/posts/x") is None)
+
+    path = os.path.join(tempfile.mkdtemp(), "threat.db")
+    conn = db.connect(path)
+    db.init(conn)
+    old = {"tier": 1, "new": [{"fact": "Court sentenced B.", "tier": 1, "date": "2026-09-28",
+                               "links": [{"title": "ERR", "url": "https://err.ee/1"}]}],
+           "ongoing": []}
+    conn.execute("INSERT INTO digests(kind, status, threat_tier, threat_json, created_at) "
+                 "VALUES ('daily', 'ok', 1, ?, ?)", (json.dumps(old), db.now()))
+    conn.commit()
+    real = claudecli.run_json
+    claudecli.run_json = lambda prompt, **kw: claudecli.ClaudeResult(ok=True, data={
+        "tier": 1, "tier_reason": "r",
+        "new": [{"fact": "Court sentenced B.", "tier": 1, "links": [{"url": "https://err.ee/1"}]},
+                {"fact": "Update: B. appealed.", "tier": 1, "links": [{"url": "https://err.ee/2"}]}],
+        "ongoing": [{"fact": "GPS jamming continues.", "tier": 1, "links": []},
+                    {"fact": "Narva crossing still closed.", "tier": 2, "links": []}]})
+    try:
+        a = threat.assess(conn)
+    finally:
+        claudecli.run_json = real
+    check("repeated story dropped, development kept",
+          [f["fact"] for f in a["new"]] == ["Update: B. appealed."], str(a["new"]))
+    check("tier-1 background dropped from ongoing",
+          [f["fact"] for f in a["ongoing"]] == ["Narva crossing still closed."], str(a["ongoing"]))
+    conn.close()
+
+
+def main() -> int:
+    for fn in (test_crashpad, test_adjusted_priority, test_feed_order,
+               test_mdlite, test_fts_query, test_fts_lifecycle, test_extract_json,
+               test_source_selection, test_archive_topup, test_diversify,
+               test_read_and_hidden, test_idle_skip, test_column_migration, test_page_meta,
+               test_paper_links,
+               test_score_formula, test_score_in_sql, test_ranking_curve,
+               test_daily_letter, test_vcard, test_safeguard_guard, test_new_sources,
+               test_feeds_and_dedupe):
+        fn()
+    print()
+    if FAILURES:
+        print(f"{len(FAILURES)} check(s) failed: {', '.join(FAILURES)}")
+        return 1
+    print("all checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

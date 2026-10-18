@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}rain — sign in{% endblock %}
+{% block body_class %}login{% endblock %}
+{% block content %}
+<div class="loginbox">
+  <h1>rain</h1>
+  <p>a personal feed</p>
+  {% if configured %}
+  <form method="post" action="/login">
+    <input type="password" name="password" placeholder="Password" autocomplete="current-password"
+           autofocus required aria-label="Password">
+    <button type="submit">Enter</button>
+  </form>
+  {% if bad %}<p class="error">Wrong password.</p>{% endif %}
+  {% else %}
+  <p class="error">No password is set yet. On the server, run:<br>
+    <span class="tag">rain passwd</span></p>
+  {% endif %}
+</div>
+{% endblock %}

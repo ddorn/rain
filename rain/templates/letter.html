@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}rain — {{ d.title }}{% endblock %}
+{% block body_class %}settings letters{% endblock %}
+
+{% block content %}
+{% set sent = request.query_params.get('sent') %}
+{% if sent == '1' %}<div class="saved">Emailed.</div>{% elif sent == '0' %}<p class="error">Email failed: {{ d.email_error }}</p>{% endif %}
+<article class="letter">
+  {% if d.vcard_html %}{{ d.vcard_html|safe }}{% endif %}
+  <p class="kicker"><a href="/letters">Letters</a> · {{ 'Essay' if d.kind == 'essay' else 'Daily letter' }} · {{ d.created_at[:16] }} UTC{% if d.topic %} · {{ d.topic }}{% endif %}</p>
+  <h1 class="letter-title">{{ d.title }}</h1>
+  {% if d.error %}<p class="error">{{ d.error }}</p>{% endif %}
+  <div class="body">{{ d.body_html|safe }}</div>
+  {% if d.status_html %}<div class="body letter-status">{{ d.status_html|safe }}</div>{% endif %}
+</article>
+
+{% if d.sources %}
+<section class="panel">
+  <h2>Sources in this letter</h2>
+  <ul class="failing">
+    {% for s in d.sources %}
+    <li><div>
+      {% if s.url %}<a href="{{ s.url }}" target="_blank" rel="noopener noreferrer">{{ s.title or s.url[:80] }}</a>
+      {% else %}<span>{{ s.title or (s.block_text or '')[:80] }}</span>{% endif %}
+      <span class="why">{{ s.author or '' }}{% if s.author %} · {% endif %}saved {{ (s.last_seen or '')[:10] }} · {{ s.status }}</span>
+    </div></li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+<section class="panel">
+  <div class="btnrow">
+    <form method="post" action="/letters/{{ d.id }}/send"><button class="btn ghost" type="submit">{{ 'Send again' if d.emailed_at else 'Send by email' }}</button></form>
+    <span class="hint" style="margin:0">{% if d.emailed_at %}emailed {{ d.emailed_at[:16] }} UTC{% elif d.email_error %}last email failed: {{ d.email_error[:160] }}{% else %}not emailed{% endif %}{% if d.cost_usd %} · ${{ '%.2f'|format(d.cost_usd) }} API-equivalent{% endif %}</span>
+  </div>
+</section>
+{% endblock %}

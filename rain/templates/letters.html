@@ -1,0 +1,97 @@
+{% extends "base.html" %}
+{% block title %}rain — letters{% endblock %}
+{% block body_class %}settings letters{% endblock %}
+
+{% block content %}
+<h1>Letters</h1>
+
+{% set messages = {
+  'writing-daily': 'Writing a daily letter in the background — it takes a few minutes, and will be emailed when done.',
+  'writing-essay': 'Writing an essay in the background — it takes several minutes, and will be emailed when done.',
+  'settings': 'Letter settings saved.',
+} %}
+{% if saved %}<div class="saved">{{ messages.get(saved, 'Saved.') }}</div>{% endif %}
+{% if running %}<div class="saved">A letter is being written right now. Reload in a few minutes.</div>{% endif %}
+{% if not has_key %}<p class="error">RESEND_API_KEY is not set in secrets.env, so letters are written but not emailed.</p>{% endif %}
+
+{% if latest_essay %}
+<a class="essay-card" href="/letters/{{ latest_essay.id }}">
+  <span class="kicker">Latest essay · {{ latest_essay.date_label }}</span>
+  <strong>{{ latest_essay.title }}</strong>
+  <span class="muted">{{ latest_essay.topic }}</span>
+</a>
+{% endif %}
+
+{% if latest_daily %}
+{% set d = latest_daily %}
+<article class="letter">
+  <p class="kicker">Latest daily letter · {{ d.date_label }}{% if d.period_start %} · covers links saved {{ d.period_start[:10] }}{% if d.period_end[:10] != d.period_start[:10] %} to {{ d.period_end[:10] }}{% endif %}{% endif %}</p>
+  <h2 class="letter-title"><a href="/letters/{{ d.id }}">{{ d.title }}</a></h2>
+  {% if d.error %}<p class="error">{{ d.error }}</p>{% endif %}
+  <div class="body">{{ d.body_html|safe }}</div>
+  {% if d.status_html %}<div class="body letter-status">{{ d.status_html|safe }}</div>{% endif %}
+</article>
+{% else %}
+<div class="empty"><h2>No letters yet</h2><p>The first one is written after the next daily run, or now:</p></div>
+{% endif %}
+
+<section class="panel">
+  <h2>Write one now</h2>
+  <p class="hint">The daily letter normally goes out right after the morning run; the essay
+    every {{ settings['letters.essay_every_days'] }} days{% if essay_due %} (one is due){% endif %}.</p>
+  <div class="btnrow">
+    <form method="post" action="/letters/write/daily"><button class="btn ghost" type="submit" {% if running %}disabled{% endif %}>Write daily letter</button></form>
+    <form method="post" action="/letters/write/essay"><button class="btn ghost" type="submit" {% if running %}disabled{% endif %}>Write essay</button></form>
+  </div>
+</section>
+
+<section class="panel">
+  <h2>Archive</h2>
+  <ul class="failing">
+    {% for a in archive %}
+    <li><div>
+      <a href="/letters/{{ a.id }}">{{ a.title or 'Untitled' }}</a>
+      <span class="why">{{ 'essay' if a.kind == 'essay' else 'daily' }} · {{ a.created_at[:16] }} · {{ a.status }}{% if a.topic %} · {{ a.topic }}{% endif %}{% if a.emailed_at %} · emailed{% elif a.email_error %} · email failed{% endif %}</span>
+    </div></li>
+    {% else %}<li><span class="muted">nothing yet</span></li>
+    {% endfor %}
+  </ul>
+</section>
+
+<section class="panel">
+  <h2 id="letter-settings">Settings</h2>
+  <form method="post" action="/settings/letters">
+    <div class="grid">
+      <div class="field"><label>Email to</label>
+        <input type="text" name="letters.email_to" value="{{ settings['letters.email_to'] }}"></div>
+      <div class="field"><label>Email from</label>
+        <input type="text" name="letters.email_from" value="{{ settings['letters.email_from'] }}"></div>
+      <div class="field"><label>Model</label>
+        <input type="text" name="letters.model" value="{{ settings['letters.model'] }}"></div>
+      <div class="field"><label>Fallback model <span class="sub">when safeguards refuse · empty = off</span></label>
+        <input type="text" name="letters.fallback_model" value="{{ settings['letters.fallback_model'] }}"></div>
+      <div class="field"><label>Essay every <span class="sub">days · 0 = off</span></label>
+        <input type="number" step="1" min="0" name="letters.essay_every_days" value="{{ settings['letters.essay_every_days'] }}"></div>
+      <div class="field"><label>Essay looks back <span class="sub">days</span></label>
+        <input type="number" step="1" min="7" name="letters.essay_window_days" value="{{ settings['letters.essay_window_days'] }}"></div>
+      <div class="field"><label>Essay sources</label>
+        <input type="number" step="1" min="2" max="10" name="letters.essay_n_sources" value="{{ settings['letters.essay_n_sources'] }}"></div>
+    </div>
+    <div class="field"><label>Feeds to follow <span class="sub">RSS/Atom URLs, one per line — new posts get a “From your feeds” section (a Substack's feed is its address + /feed)</span></label>
+      <textarea name="letters.feeds" rows="4" spellcheck="false">{{ settings['letters.feeds'] }}</textarea></div>
+    <h3 class="sub" style="font-size:.9rem;margin:.6rem 0 .4rem">Russia → Estonia watch · <a href="/threat">tiers &amp; history</a></h3>
+    <div class="grid">
+      <div class="field"><label>Lead the letter from tier</label>
+        <input type="number" step="1" min="1" max="5" name="threat.high_tier" value="{{ settings['threat.high_tier'] }}"></div>
+    </div>
+    <div class="field"><label>Alert feeds <span class="sub">RSS/Atom URLs, one per line — e.g. Google Alerts set to “Deliver to: RSS feed”</span></label>
+      <textarea name="threat.feeds" rows="3" spellcheck="false">{{ settings['threat.feeds'] }}</textarea></div>
+    <label class="check"><input type="checkbox" name="threat.enabled" value="1" {% if settings['threat.enabled'] == '1' %}checked{% endif %}><span>Include the watch in the daily letter</span></label><br>
+    <label class="check"><input type="checkbox" name="letters.daily_enabled" value="1" {% if settings['letters.daily_enabled'] == '1' %}checked{% endif %}><span>Send a daily letter after each morning run</span></label>
+    <p class="hint" style="margin-top:.6rem">With Resend's shared <span class="tag">onboarding@resend.dev</span>
+      sender, mail only reaches the address that owns the Resend account. The prompts are
+      editable on the <a href="/settings#prompts">settings page</a>.</p>
+    <div class="btnrow"><button class="btn" type="submit">Save</button></div>
+  </form>
+</section>
+{% endblock %}

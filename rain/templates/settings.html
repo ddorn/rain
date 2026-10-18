@@ -1,0 +1,402 @@
+{% extends "base.html" %}
+{% block title %}rain — control{% endblock %}
+{% block body_class %}settings{% endblock %}
+
+{% macro chart(c) %}
+<div class="chart">
+  <h3>{{ c.title }}</h3>
+  {% if c.empty %}
+  <p class="nodata">no data yet</p>
+  {% else %}
+  {% if c.series|length > 1 or c.series[0].name != 'droplets' %}
+  <div class="legend">
+    {% for s in c.series %}
+    <span><i class="swatch" style="background: {{ s.color }}"></i>{{ s.name }}</span>
+    {% endfor %}
+  </div>
+  {% endif %}
+  <svg viewBox="0 0 {{ c.w }} {{ c.h }}" role="img" aria-label="{{ c.title }}">
+    {% for t in c.yticks %}
+    <line class="gridline" x1="34" y1="{{ t.y }}" x2="{{ c.w }}" y2="{{ t.y }}"/>
+    <text class="axis" x="30" y="{{ t.y + 3 }}" text-anchor="end">{{ t.label }}</text>
+    {% endfor %}
+    {# Colours go through style= so that var(--…) resolves in every browser. #}
+    {% for b in c.bars %}
+    <rect x="{{ b.x }}" y="{{ b.y }}" width="{{ b.w }}" height="{{ b.h }}" rx="1.5"
+          style="fill: {{ b.color }}"><title>{{ b.title }}</title></rect>
+    {% endfor %}
+    {% for s in c.series %}{% if s.points %}
+    <polyline points="{{ s.points }}" style="fill: none; stroke: {{ s.color }}"
+              stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+    {% endif %}{% endfor %}
+    {% for x in c.xlabels %}
+    <text class="axis" x="{{ x.x }}" y="{{ c.h - 6 }}" text-anchor="middle">{{ x.label }}</text>
+    {% endfor %}
+  </svg>
+  {% endif %}
+</div>
+{% endmacro %}
+
+{% block scripts %}
+<script src="/static/settings.js?v=1" defer></script>
+{% endblock %}
+
+{% block content %}
+<h1>Control</h1>
+
+{% set messages = {
+  'run': 'Pipeline run started.',
+  'already-running': 'A run is already in progress.',
+  'ranking': 'Ranking saved. Any manual feed order was cleared.',
+  'display': 'Display settings saved.',
+  'prompts': 'Prompts saved.',
+  'pipeline': 'Pipeline limits saved.',
+  'retry': 'Source queued for another attempt.',
+  'unhidden': 'Source restored to the feed.',
+  'unread': 'Droplet put back in the feed.',
+  'unread-all': 'All droplets marked unread.',
+} %}
+{% if saved %}<div class="saved">{{ messages.get(saved, 'Saved.') }}</div>{% endif %}
+
+<section class="panel">
+  <h2 id="health">Pipeline health</h2>
+  <div class="health" id="healthline" data-running="{{ 1 if health.running else 0 }}">
+    <span class="dot {{ health.status }}" id="healthdot"></span>
+    <strong id="healthlabel">
+      {% if health.status == 'running' %}Running
+      {% elif health.status == 'ok' %}Healthy
+      {% elif health.status == 'stale' %}No run in the last 36 hours
+      {% elif health.status == 'unknown' %}Never run
+      {% else %}Last run {{ health.status }}{% endif %}
+    </strong>
+    {% if health.last_run %}
+    <span class="hint" style="margin:0">
+      {% if health.running %}· started {{ health.last_run.started_at }} UTC
+      {% else %}· last run {{ health.last_run.started_at }} UTC
+        {% if health.last_run.duration_s %}· {{ '%.1f'|format(health.last_run.duration_s / 60) }} min{% endif %}
+      {% endif %}
+    </span>
+    {% endif %}
+  </div>
+  {% if health.running %}
+  <p class="progress" id="runprogress">{{ health.progress }}</p>
+  {% else %}
+  <p class="progress" id="runprogress" hidden></p>
+  {% endif %}
+
+  {% if health.last_run and health.last_run.error %}
+  <p class="error">{{ health.last_run.error }}</p>
+  {% endif %}
+
+  {% set w = health.window %}
+  <p class="kvhead">Last {{ w.days }} days · {{ w.runs }} run{{ '' if w.runs == 1 else 's' }}{% if w.runs_failed %},
+    {{ w.runs_failed }} of them unsuccessful{% endif %}</p>
+  <div class="kv">
+    <div><span class="n">{{ w.droplets }}</span><span class="l">droplets made</span></div>
+    <div><span class="n">{{ w.sources_ok }}</span><span class="l">sources done</span></div>
+    <div><span class="n">{{ w.sources_failed }}</span><span class="l">skipped attempts</span></div>
+    <div><span class="n">{{ w.five_hour }}%</span><span class="l">of 5h limit</span></div>
+    <div><span class="n">{{ w.seven_day }}%</span><span class="l">of week limit</span></div>
+    <div><span class="n">{{ w.minutes }}</span><span class="l">minutes running</span></div>
+  </div>
+  {% if w.usage_gaps %}
+  <p class="kvfoot">⚠ {{ w.usage_gaps }} run{{ '' if w.usage_gaps == 1 else 's' }} could not
+    read plan usage, so the two limit figures above understate what rain actually consumed.</p>
+  {% endif %}
+  <p class="kvfoot">Right now: <strong>{{ totals.droplets }}</strong> droplets stored from
+    <strong>{{ totals.ok_sources }}</strong> of <strong>{{ totals.sources }}</strong> sources ·
+    <strong>{{ health.pending_sources }}</strong> waiting ·
+    <strong>{{ health.failed_sources }}</strong> parked after repeated failures.</p>
+
+  <form method="post" action="/settings/run" class="btnrow">
+    <button class="btn" type="submit" id="runbtn"
+            {% if health.running %}disabled{% endif %}>
+      {% if health.running %}Running…{% else %}Run pipeline now{% endif %}
+    </button>
+    <span class="hint" style="margin:0">
+      {% if health.running %}this page updates itself and reloads when the run finishes
+      {% else %}runs in the background{% endif %}
+    </span>
+  </form>
+</section>
+
+<section class="panel">
+  <h2 id="usage">Claude usage</h2>
+  <p class="hint">How much of your plan the rain job consumes. Units are percentage points
+    of the 5-hour and weekly limits.</p>
+  {{ chart(charts.limits) }}
+  {{ chart(charts.utilisation) }}
+</section>
+
+<section class="panel">
+  <h2 id="throughput">Job throughput</h2>
+  {{ chart(charts.duration) }}
+  {{ chart(charts.droplets) }}
+  {{ chart(charts.reads) }}
+</section>
+
+<section class="panel">
+  <h2 id="ranking">Ranking</h2>
+  <p class="hint">The feed weight is
+    <span class="tag">S ÷ (T + 2)^g</span> — S is the adjusted priority, T the age in
+    hours since the droplet was written, and g the gravity exponent.
+    Adjusted priority runs from 10 for a source's top droplet down toward 1, stopping short
+    of the floor for sources with few droplets so their tails stay visible.
+    Age counts from when rain wrote the droplet, not from the crashpad date shown on the
+    card, so an article saved long ago still arrives at the top when it is finally read.
+    Higher gravity means the feed forgets faster. Saving here clears any manual ordering.</p>
+  <form method="post" action="/settings/ranking">
+    <div class="grid">
+      <div class="field">
+        <label for="gravity">Gravity <span class="sub">g · default 1.8</span></label>
+        <input type="number" step="0.1" min="0" max="10" id="gravity" name="gravity"
+               value="{{ settings['rank.gravity'] }}">
+      </div>
+      <div class="field">
+        <label for="source_fatigue">Source mixing <span class="sub">default 0.3</span></label>
+        <input type="number" step="0.05" min="0.05" max="1" id="source_fatigue"
+               name="source_fatigue" value="{{ settings['rank.source_fatigue'] }}">
+      </div>
+      <div class="field">
+        <label for="day_fatigue">Day mixing <span class="sub">default 0.6</span></label>
+        <input type="number" step="0.05" min="0.05" max="1" id="day_fatigue"
+               name="day_fatigue" value="{{ settings['rank.day_fatigue'] }}">
+      </div>
+    </div>
+    <p class="hint">Mixing stops the feed arriving in blocks. Every droplet of one source
+      shares a timestamp and every source in one run shares a day, so plain score order
+      shows you the same source, then the same day, in a run. Each factor discounts the
+      next droplet from a group you have already been shown: at 0.3 a source's second
+      droplet is worth 30% of its score, its third 9%. Lower mixes harder;
+      <span class="tag">1.0</span> turns mixing off. Saving here clears manual ordering.</p>
+    <div class="btnrow"><button class="btn" type="submit">Save ranking</button></div>
+  </form>
+
+  {% set rc = charts.ranking %}
+  <div class="chart" id="rankchart" data-geom='{{ rc.geom|tojson }}'>
+    <h3>{{ rc.title }}</h3>
+    <p class="hint" style="margin:.1rem 0 .5rem">Each line is a droplet of that adjusted
+      priority. Where a line sits above another, that droplet outranks it — so read across
+      to see how old a priority-10 droplet can get before a fresh priority-4 one passes it.
+      The y axis is logarithmic. Change gravity above and the curves follow.</p>
+    <div class="legend">
+      {% for s in rc.series %}
+      <span><i class="swatch" style="background: {{ s.color }}"></i>{{ s.name }}</span>
+      {% endfor %}
+    </div>
+    <svg viewBox="0 0 {{ rc.w }} {{ rc.h }}" role="img" aria-label="{{ rc.title }}">
+      {% for t in rc.yticks %}
+      <line class="gridline" x1="34" y1="{{ t.y }}" x2="{{ rc.w }}" y2="{{ t.y }}"/>
+      <text class="axis ytick" x="30" y="{{ t.y + 3 }}" text-anchor="end">{{ t.label }}</text>
+      {% endfor %}
+      {% for s in rc.series %}
+      <polyline data-adj="{{ s.adj }}" points="{{ s.points }}"
+                style="fill: none; stroke: {{ s.color }}" stroke-width="1.8"
+                stroke-linejoin="round" stroke-linecap="round"/>
+      {% endfor %}
+      {% for x in rc.xlabels %}
+      <text class="axis xtick" x="{{ x.x }}" y="{{ rc.h - 6 }}" text-anchor="middle">{{ x.label }}</text>
+      {% endfor %}
+    </svg>
+  </div>
+
+  <form method="post" action="/settings/display" class="btnrow" style="margin-top:.9rem">
+    <label class="check">
+      <input type="checkbox" name="show_priority" value="1"
+             {% if settings['ui.show_priority'] == '1' %}checked{% endif %}>
+      <span>Show adjusted priority on each droplet</span>
+    </label>
+    <button class="btn ghost" type="submit">Save</button>
+  </form>
+</section>
+
+<section class="panel">
+  <h2 id="prompts">Prompts &amp; profile</h2>
+  <p class="hint">Every prompt rain sends to Claude. Placeholders in
+    <span class="tag">{{ '{{name}}' }}</span> form are filled in at run time.</p>
+  <form method="post" action="/settings/prompts">
+    {% for p in prompts %}
+    <div class="field">
+      <label for="{{ p.key }}">{{ p.label }}
+        {% if not p.is_default %}<span class="sub">· edited</span>{% endif %}
+      </label>
+      <p class="hint" style="margin:.1rem 0 .35rem">{{ p.help }}
+        {% if p.placeholders %}<br>Placeholders:
+          {% for ph in p.placeholders %}<span class="tag">{{ '{{' ~ ph ~ '}}' }}</span> {% endfor %}
+        {% endif %}
+      </p>
+      <textarea id="{{ p.key }}" name="{{ p.key }}" rows="{{ 20 if p.key.startswith('prompt') else 12 }}"
+                spellcheck="false">{{ p.value }}</textarea>
+    </div>
+    {% endfor %}
+    <div class="btnrow"><button class="btn" type="submit">Save prompts</button></div>
+  </form>
+  <div class="btnrow">
+    {% for p in prompts %}{% if not p.is_default %}
+    <form method="post" action="/settings/prompt-reset">
+      <input type="hidden" name="key" value="{{ p.key }}">
+      <button class="btn ghost" type="submit">Reset {{ p.label }}</button>
+    </form>
+    {% endif %}{% endfor %}
+  </div>
+</section>
+
+<section class="panel">
+  <h2 id="pipeline">Pipeline limits</h2>
+  <p class="hint">Rain stops before a run pushes your account past these caps.</p>
+  <form method="post" action="/settings/pipeline">
+    <div class="grid">
+      <div class="field">
+        <label>5-hour cap <span class="sub">%</span></label>
+        <input type="number" step="1" min="1" max="100" name="pipeline.max_five_hour_pct"
+               value="{{ settings['pipeline.max_five_hour_pct'] }}">
+      </div>
+      <div class="field">
+        <label>Weekly cap <span class="sub">%</span></label>
+        <input type="number" step="1" min="1" max="100" name="pipeline.max_seven_day_pct"
+               value="{{ settings['pipeline.max_seven_day_pct'] }}">
+      </div>
+      <div class="field">
+        <label>Sources per run</label>
+        <input type="number" step="1" min="1" name="pipeline.max_sources_per_run"
+               value="{{ settings['pipeline.max_sources_per_run'] }}">
+      </div>
+      <div class="field">
+        <label>Pause between <span class="sub">seconds</span></label>
+        <input type="number" step="1" min="0" name="pipeline.pause_seconds"
+               value="{{ settings['pipeline.pause_seconds'] }}">
+      </div>
+      <div class="field">
+        <label>Min readable text <span class="sub">chars</span></label>
+        <input type="number" step="100" min="0" name="pipeline.min_content_chars"
+               value="{{ settings['pipeline.min_content_chars'] }}">
+      </div>
+      <div class="field">
+        <label>Daily ingest window <span class="sub">days</span></label>
+        <input type="number" step="1" min="1" name="pipeline.daily_days"
+               value="{{ settings['pipeline.daily_days'] }}">
+      </div>
+      <div class="field">
+        <label>Backfill window <span class="sub">days</span></label>
+        <input type="number" step="1" min="1" name="pipeline.backfill_days"
+               value="{{ settings['pipeline.backfill_days'] }}">
+      </div>
+      <div class="field">
+        <label>Top up quiet runs to <span class="sub">sources</span></label>
+        <input type="number" step="1" min="0" name="pipeline.topup_target"
+               value="{{ settings['pipeline.topup_target'] }}">
+      </div>
+      <div class="field">
+        <label>Top-up recency bias <span class="sub">newest : oldest</span></label>
+        <input type="number" step="1" min="1" name="pipeline.topup_recency_ratio"
+               value="{{ settings['pipeline.topup_recency_ratio'] }}">
+      </div>
+      <div class="field">
+        <label>Daily run time limit <span class="sub">minutes</span></label>
+        <input type="number" step="5" min="0" name="pipeline.max_minutes"
+               value="{{ settings['pipeline.max_minutes'] }}">
+      </div>
+      <div class="field">
+        <label>Idle: no top-up after <span class="sub">days without reading</span></label>
+        <input type="number" step="1" min="0" name="pipeline.idle_days"
+               value="{{ settings['pipeline.idle_days'] }}">
+      </div>
+    </div>
+    <p class="hint">A run that finds fewer sources than the top-up target fills the
+      rest from crashpad entries rain has never read, however old — drawn at random
+      with the newest unseen entry that many times likelier than the oldest.</p>
+    <p class="hint">When nothing was read for that many days and unread droplets are
+      still waiting, the daily run skips the archive top-up — no point digging up old
+      entries nobody is reading. Links you saved recently are always processed. 0
+      disables the rule.</p>
+    <label class="check" style="margin-bottom:.6rem">
+      <input type="checkbox" name="pipeline.make_droplets" value="1"
+             {% if settings['pipeline.make_droplets'] == '1' %}checked{% endif %}>
+      <span>Make feed droplets (off = letters only: links are still read for the letter,
+        without the Sonnet calls)</span>
+    </label>
+    <div class="btnrow"><button class="btn" type="submit">Save limits</button></div>
+  </form>
+</section>
+
+{% if hidden_sources %}
+<section class="panel">
+  <h2 id="hidden">Sources removed from the feed</h2>
+  <p class="hint">Nothing was deleted — these droplets are still in the database and still
+    turn up in search. Restore a source to put its droplets back in the feed.</p>
+  <ul class="failing">
+    {% for s in hidden_sources %}
+    <li>
+      <div>
+        {% if s.url %}<a href="{{ s.url }}" target="_blank" rel="noopener noreferrer">{{ s.title or s.url[:80] }}</a>
+        {% else %}<span>{{ s.title or s.key }}</span>{% endif %}
+        <span class="why">{{ s.droplets }} droplet(s) · removed {{ s.hidden_at }}</span>
+      </div>
+      <form method="post" action="/settings/unhide/{{ s.id }}">
+        <button class="btn ghost" type="submit">Restore</button>
+      </form>
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+{% if read_total %}
+<section class="panel">
+  <h2 id="read">Droplets you have read</h2>
+  <p class="hint">{{ read_total }} droplet(s) marked read and kept out of the feed. Search
+    still finds them. The {{ read_droplets|length }} most recent are listed here.</p>
+  <ul class="failing">
+    {% for r in read_droplets %}
+    <li>
+      <div>
+        <span>{{ r.title }}</span>
+        <span class="why">{{ r.source_title or '' }} · read {{ r.read_at }}</span>
+      </div>
+      <form method="post" action="/settings/unread/{{ r.id }}">
+        <button class="btn ghost" type="submit">Unread</button>
+      </form>
+    </li>
+    {% endfor %}
+  </ul>
+  <form method="post" action="/settings/unread-all">
+    <div class="btnrow"><button class="btn ghost" type="submit">Mark all unread</button></div>
+  </form>
+</section>
+{% endif %}
+
+{% if failing %}
+<section class="panel">
+  <h2 id="failing">Sources that did not produce droplets</h2>
+  <p class="hint">Usually a page that has no readable text (video, paywall, JS-only site).
+    Rain retries up to 3 times; use retry to reset the counter.</p>
+  <ul class="failing">
+    {% for f in failing %}
+    <li>
+      <div>
+        {% if f.url %}<a href="{{ f.url }}" target="_blank" rel="noopener noreferrer">{{ f.url[:80] }}</a>
+        {% else %}<span>{{ f.key }}</span>{% endif %}
+        <span class="why">{{ f.error }} · {{ f.attempts }} attempt(s) · seen {{ f.last_seen }}</span>
+      </div>
+      <form method="post" action="/settings/retry/{{ f.id }}">
+        <button class="btn ghost" type="submit">Retry</button>
+      </form>
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+<section class="panel">
+  <h2 id="logs">Recent log</h2>
+  <div class="logs">{% for l in logs %}<span class="ts">{{ l.ts[5:16] }}</span> <span class="{{ l.level }}">{{ l.msg }}</span>
+{% endfor %}{% if not logs %}no events yet{% endif %}</div>
+</section>
+
+<section class="panel">
+  <h2>Session</h2>
+  <form method="post" action="/logout" class="btnrow">
+    <button class="btn ghost" type="submit">Sign out</button>
+  </form>
+</section>
+{% endblock %}

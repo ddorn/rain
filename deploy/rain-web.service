@@ -1,0 +1,22 @@
+[Unit]
+Description=rain — personal feed website
+After=network.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/opt/rain
+RuntimeDirectory=rain
+RuntimeDirectoryMode=0755
+Environment=RAIN_ROOT=/opt/rain
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/rain/.venv/bin/uvicorn rain.web:app \
+    --uds /run/rain/app.sock \
+    --forwarded-allow-ips='*' \
+    --no-access-log
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

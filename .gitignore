@@ -1,0 +1,11 @@
+# Personal values: see private.env.example and profile.example.md
+private.env
+profile.md
+secrets.env
+
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+rain/static/fonts/
+data/
