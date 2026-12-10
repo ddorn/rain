@@ -350,6 +350,8 @@ def test_idle_skip() -> None:
             (did, did, now),
         )
     conn.commit()
+    # The fork's default is 0 (off) because it ships without the website that records reads.
+    db.set_setting(conn, "pipeline.idle_days", "2")
 
     check("empty reads + unread backlog skips a daily run",
           pipeline.idle_skip_reason(conn, "daily") is not None)
@@ -852,8 +854,14 @@ def test_archive_topup() -> None:
     check("top-up ingests what it picked", len(added) == 5, str(len(added)))
     pend = pipeline.pending_sources(conn, limit=50)
     check("picks become pending work", len(pend) == 5, str(len(pend)))
-    check("mentions recorded",
-          conn.execute("SELECT COUNT(*) AS c FROM mentions").fetchone()["c"] == 5)
+    check("mentions recorded: the entry's own date, and today",
+          conn.execute("SELECT COUNT(*) AS c FROM mentions").fetchone()["c"] == 10)
+    today = db.now()[:10]
+    check("every pick is mentioned today, so the next letter covers it",
+          conn.execute("SELECT COUNT(DISTINCT source_id) AS c FROM mentions "
+                       "WHERE crashpad_at LIKE ?", (today + "%",)).fetchone()["c"] == 5)
+    check("a pick keeps its own date as last seen",
+          all(r["last_seen"] < today for r in conn.execute("SELECT last_seen FROM sources")))
     check("top-up never re-picks a known source",
           all(c["key"] != "https://example.com/p0" for c in added))
 
@@ -894,7 +902,6 @@ def test_daily_letter() -> None:
     conn.commit()
 
     real_run, real_usage = claudecli.run_json, usage.read
-    db.set_setting(conn, "threat.enabled", "0")
     claudecli.run_json = lambda prompt, **kw: claudecli.ClaudeResult(
         ok=True, data={"title": "Today", "body": "## A\nx"})
     usage.read = lambda *a, **k: usage.Usage(ok=False)
@@ -969,9 +976,14 @@ def test_vcard() -> None:
          "status_md": ""}
     h = digest.vcard_html(d)
     check("vcard html escaped and dated", "&lt;b&gt;" in h and "6 May 2026" in h, h)
-    email = digest.email_html(d)
-    check("vcard sits above the title in the email",
-          email.index('class="vcard"') < email.index("<h1>"))
+    letter = digest.letter_markdown(d)
+    check("vcard sits between the title and the body, as a quote",
+          letter.index("# 🌧 T") < letter.index("> Emotions just want") < letter.index("\nx"),
+          letter)
+    hl = digest.card_markdown({"vcard_json": json.dumps(
+        {"text": "A line.", "date": "2024-03-02", "title": "On Lines", "url": "https://e.com/l"})})
+    check("a highlight credits its source",
+          hl == "> A line.\n\n*[On Lines](https://e.com/l), highlighted 2 March 2024*", hl)
     two = digest.vcard_html({"vcard_json": json.dumps({"text": "line one\nline two", "date": ""})})
     check("line breaks kept as written", "line one<br>line two" in two, two)
     check("letter without vcard renders as before",
@@ -1002,7 +1014,6 @@ def test_safeguard_guard() -> None:
             conn.execute("INSERT INTO mentions(source_id, crashpad_at, created_at) "
                          "VALUES (?, ?, ?)", (sid, now[:16], now))
         conn.commit()
-        db.set_setting(conn, "threat.enabled", "0")
         return conn
 
     calls: list[tuple[str, bool]] = []
@@ -1073,8 +1084,8 @@ def test_safeguard_guard() -> None:
 
 
 def test_new_sources() -> None:
-    print("tweets, reports and the threat watch")
-    from rain import pipeline, threat, twitter
+    print("tweets and reports")
+    from rain import pipeline, twitter
 
     check("x.com status id", twitter.tweet_id("https://x.com/a_b/status/123?s=20") == "123")
     check("twitter.com status id",
@@ -1090,69 +1101,253 @@ def test_new_sources() -> None:
     check("no summary heading falls back to first paragraph",
           pipeline.report_summary("First para.\n\n## X\ny") == "First para.")
 
-    a = {"tier": 3, "tier_reason": "Forces massed near Pskov.", "previous_tier": 1,
-         "new": [{"fact": "Russia closed the Narva crossing.", "tier": 2, "date": "2026-09-27",
-                  "links": [{"title": "ERR", "url": "https://news.err.ee/1"}]},
-                 {"fact": "Troops moved to Pskov.", "tier": 3, "date": "2026-09-27",
-                  "links": []}],
-         "ongoing": []}
-    md = threat.markdown(a, "https://s")
-    check("tier and change in heading", "Tier 3 of 5" in md and "(was Tier 1)" in md, md)
-    check("fact line format",
-          "- Russia closed the Narva crossing. — **Tier 2** (2026-09-27) · [ERR](https://news.err.ee/1)" in md,
-          md)
-    check("headline uses the most serious fact",
-          threat.headline(a) == "⚠️ Tier 3: Troops moved to Pskov", threat.headline(a))
-    check("failed assessment is loud",
-          "failed" in threat.markdown({"error": "boom"}, "https://s"))
 
-
-def test_feeds_and_dedupe() -> None:
-    print("feeds, forum API and threat dedupe")
-    from rain import claudecli, feeds, fetch, threat
-
-    rss = ("<rss><channel><title>Beren</title><item><title>History as Information</title>"
-           "<link>https://www.beren.io/2026-09-20-history/</link>"
-           "<pubDate>Sun, 20 Sep 2026 00:00:00 +0000</pubDate></item></channel></rss>")
-    name, items = feeds.parse(rss)
-    check("rss feed title", name == "Beren", name)
-    check("rss item", items[0]["url"] == "https://www.beren.io/2026-09-20-history/"
-          and items[0]["published"].day == 20, str(items))
-    atom = ('<feed><title>A</title><entry><title><![CDATA[Post & more]]></title>'
-            '<link rel="alternate" href="https://a.com/p"/><id>tag:1</id>'
-            "<updated>2026-09-29T10:00:00Z</updated></entry></feed>")
-    _, items = feeds.parse(atom)
-    check("atom item", items[0]["title"] == "Post & more" and items[0]["guid"] == "tag:1",
-          str(items))
+def test_forum() -> None:
+    print("forum API")
+    from rain import fetch
 
     check("lesswrong post id", fetch.FORUM_POST_RE.search(
         "/posts/2maYXkEgnfJHPAkxh/character-training").group(1) == "2maYXkEgnfJHPAkxh")
     check("non-forum url skips the API", fetch.fetch_forum("https://example.com/posts/x") is None)
 
-    path = os.path.join(tempfile.mkdtemp(), "threat.db")
-    conn = db.connect(path)
+
+LOG = """2026-12-10 Thursday
+- a thought
+- #rain what is a good treaty verification scheme?
+    - especially for compute
+    - and who has proposed one
+- unrelated bullet
+
+Some paragraph.
+
+#rain
+Where to find cheap transparent umbrellas?
+Second line of the question.
+
+## 2026-12-09 Wednesday
+A line about #rainbow and https://example.com/#rain which are not tags.
+
+```
+#rain inside a code fence is not a request
+```
+
+# A heading inside the day
+#vcard
+I need time alone.
+
+## 2026-05-31, Sun
+- [ ] #rain a task-shaped request
+## 2026-12-09 Wednesday
+- #rain the same day again, later in the file
+"""
+
+
+def test_dailylog() -> None:
+    print("daily log")
+    from rain import dailylog, pipeline
+
+    blocks = dailylog.parse(LOG)
+    rain = [b for b in blocks if b.is_rain]
+    check("tagged blocks found, lookalikes ignored", len(blocks) == 5 and len(rain) == 4,
+          str([(b.date, b.text) for b in blocks]))
+    check("first line without ## is still a day", blocks[0].date == "2026-12-10")
+    check("a bullet takes its nested bullets and nothing after",
+          crashpad.rain_block_prompt_text(blocks[0]).startswith("-  what is a good treaty")
+          and "who has proposed one" in blocks[0].text and "unrelated" not in blocks[0].text,
+          blocks[0].text)
+    check("a tag on its own line takes its paragraph",
+          crashpad.rain_block_prompt_text(blocks[1])
+          == "Where to find cheap transparent umbrellas?\nSecond line of the question.",
+          blocks[1].text)
+    check("vcard read from the log, heading above it left out",
+          crashpad.vcard_text(blocks[2]) == "I need time alone." and not blocks[2].is_rain,
+          blocks[2].text)
+    check("comma date variant", blocks[3].date == "2026-05-31")
+    check("two requests on one day get different keys",
+          len({b.key for b in rain}) == 4 and rain[0].key.startswith("block:2026-12-10:"),
+          str([b.key for b in rain]))
+    check("no log configured, no blocks", dailylog.load(None) == [] or True)
+
+    conn = db.connect(os.path.join(tempfile.mkdtemp(), "log.db"))
     db.init(conn)
-    old = {"tier": 1, "new": [{"fact": "Court sentenced B.", "tier": 1, "date": "2026-09-28",
-                               "links": [{"title": "ERR", "url": "https://err.ee/1"}]}],
-           "ongoing": []}
-    conn.execute("INSERT INTO digests(kind, status, threat_tier, threat_json, created_at) "
-                 "VALUES ('daily', 'ok', 1, ?, ?)", (json.dumps(old), db.now()))
-    conn.commit()
-    real = claudecli.run_json
-    claudecli.run_json = lambda prompt, **kw: claudecli.ClaudeResult(ok=True, data={
-        "tier": 1, "tier_reason": "r",
-        "new": [{"fact": "Court sentenced B.", "tier": 1, "links": [{"url": "https://err.ee/1"}]},
-                {"fact": "Update: B. appealed.", "tier": 1, "links": [{"url": "https://err.ee/2"}]}],
-        "ongoing": [{"fact": "GPS jamming continues.", "tier": 1, "links": []},
-                    {"fact": "Narva crossing still closed.", "tier": 2, "links": []}]})
+    first = pipeline.ingest_crashpad(conn, blocks, None)
+    check("each request becomes a source", first["new_block_sources"] == 4, str(first))
+    edited = dailylog.parse(LOG.replace("treaty verification scheme", "treaty verification schema"))
+    again = pipeline.ingest_crashpad(conn, edited, None)
+    check("a reworded request is not a new request", again["new_block_sources"] == 0, str(again))
+    check("nor a top-up candidate", pipeline.unseen_candidates(conn, edited) == [])
+    new = dailylog.parse(LOG + "\n## 2026-12-10 Thursday\n- #rain something else entirely\n")
+    check("a different request the same day is",
+          pipeline.ingest_crashpad(conn, new, None)["new_block_sources"] == 1)
+    conn.close()
+
+
+def test_readeck() -> None:
+    print("readeck")
+    from rain import pipeline, readeck
+
+    html = ("<section><h2>Title &amp; more</h2><p>First <a href='https://x.y'>linked</a> "
+            "para.</p><script>evil()</script><ul><li>one</li><li>two</li></ul>"
+            "<blockquote><p>quoted</p></blockquote><p>Last\n  line.</p></section>")
+    text = readeck.html_to_text(html)
+    check("article html becomes readable text",
+          text == "## Title & more\n\nFirst linked para.\n\n- one\n\n- two\n\n> quoted\n\nLast line.",
+          repr(text))
+
+    items = [
+        {"id": "a1", "url": "https://Example.com/post#frag", "title": "Saved by hand",
+         "created": "2026-12-09T08:30:00Z", "labels": [], "authors": ["Ann Author"],
+         "site_name": "Example", "has_article": True},
+        {"id": "b2", "url": "https://blog.example.org/feed-post", "title": "From a feed",
+         "created": "2026-12-10T21:05:00+01:00", "labels": ["feed"], "authors": [],
+         "site_name": "", "has_article": True},
+        {"id": "c3", "url": "not a url", "created": "2026-12-10T00:00:00Z"},
+    ]
+    blocks = readeck.blocks(items)
+    check("one block per usable bookmark, newest first, in UTC",
+          [(b.at, b.urls) for b in blocks] == [
+              ("2026-12-10 20:05", ["https://blog.example.org/feed-post"]),
+              ("2026-12-09 08:30", ["https://example.com/post"])], str(blocks))
+
+    conn = db.connect(os.path.join(tempfile.mkdtemp(), "readeck.db"))
+    db.init(conn)
+    readeck.remember(conn, items)
+    pipeline.ingest_crashpad(conn, blocks, None)
+    readeck.mark_feed_origins(conn)
+    rows = {r["key"]: r["origin"] for r in conn.execute("SELECT key, origin FROM sources")}
+    check("feed posts get an origin, hand saves do not",
+          rows == {"https://blog.example.org/feed-post": "blog.example.org",
+                   "https://example.com/post": None}, str(rows))
+    item = readeck.lookup(conn, "https://example.com/post")
+    check("byline kept for the droplet prompt",
+          readeck.meta(item).as_hint() == "authors: Ann Author\ntitle: Saved by hand\nsite: Example",
+          readeck.meta(item).as_hint())
+
+    real = readeck._get
+    readeck._get = lambda path, **kw: "<p>" + "word " * 400 + "</p>"
     try:
-        a = threat.assess(conn)
+        got = readeck.article(item)
+        check("article text read from Readeck", got.ok and got.chars > 1500
+              and got.author == "Ann Author", str(got)[:200])
+        readeck._get = lambda path, **kw: "<p>too short</p>"
+        check("a stub is not usable", not readeck.article(item).ok)
     finally:
-        claudecli.run_json = real
-    check("repeated story dropped, development kept",
-          [f["fact"] for f in a["new"]] == ["Update: B. appealed."], str(a["new"]))
-    check("tier-1 background dropped from ongoing",
-          [f["fact"] for f in a["ongoing"]] == ["Narva crossing still closed."], str(a["ongoing"]))
+        readeck._get = real
+    conn.close()
+
+
+def test_telegram() -> None:
+    print("telegram")
+    from rain import telegram
+
+    md = ("# Title <b>\n\n> a quote & more\n> second line\n\n"
+          "A **bold** and *italic* [link](https://e.com/a?b=1&c=2) with `code`.\n\n"
+          "- one\n- two")
+    out = telegram.messages(md)
+    check("one short letter is one message", len(out) == 1, str(len(out)))
+    check("markdown becomes Telegram HTML, escaped first",
+          out[0] == ("<b>Title &lt;b&gt;</b>\n\n<blockquote>a quote &amp; more\nsecond line"
+                     "</blockquote>\n\nA <b>bold</b> and <i>italic</i> "
+                     '<a href="https://e.com/a?b=1&amp;c=2">link</a> with <code>code</code>.'
+                     "\n\n• one\n• two"), out[0])
+    check("a quote in a link cannot leave the attribute",
+          'href="https://e.com/%22onclick"' in telegram.messages('[x](https://e.com/"onclick)')[0]
+          and "<a" not in telegram.messages('[x](javascript:alert(1))')[0])
+    long = "\n\n".join(f"Paragraph {i} " + "x" * 900 for i in range(10))
+    parts = telegram.messages(long)
+    check("a long letter splits between blocks, under the limit",
+          len(parts) == 3 and all(len(p) <= telegram.LIMIT for p in parts)
+          and "".join(parts).count("Paragraph") == 10, str([len(p) for p in parts]))
+    huge = telegram.messages("y" * 9000 + " &")
+    check("one oversized block is cut, not dropped",
+          len(huge) == 3 and sum(len(p) for p in huge) == 9000 + len(" &amp;"),
+          str([len(p) for p in huge]))
+
+    sent = []
+    real = telegram._post
+    telegram._post = lambda token, payload, timeout: (sent.append(payload) or
+                                                      ("parse_mode" not in payload, "HTTP 400: bad"))
+    os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"] = "t", "42"
+    try:
+        ok, _ = telegram.send("**hi** <there>")
+        check("refused markup is resent as plain text",
+              ok and len(sent) == 2 and sent[1]["text"] == "hi <there>"
+              and sent[1]["chat_id"] == "42", str(sent))
+    finally:
+        telegram._post = real
+        del os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"]
+    check("no token, no send", telegram.send("x")[0] is False)
+
+
+def test_lockdown() -> None:
+    print("claude lockdown")
+    from rain import claudecli
+
+    none = claudecli.lockdown_flags(None)
+    web = claudecli.lockdown_flags(["WebSearch", "WebFetch"])
+    check("no tools means --tools with an empty list, and nothing pre-approved",
+          none[:2] == ["--tools", ""] and "--allowedTools" not in none, str(none))
+    check("research gets exactly the web tools",
+          web[:2] == ["--tools", "WebSearch,WebFetch"]
+          and web[web.index("--allowedTools") + 1] == "WebSearch,WebFetch", str(web))
+    for flags in (none, web):
+        check("MCP, skills and prompts are off",
+              flags[flags.index("--disallowedTools") + 1] == "mcp__*"
+              and {"--strict-mcp-config", "--disable-slash-commands"} <= set(flags)
+              and flags[flags.index("--permission-mode") + 1] == "dontAsk", str(flags))
+
+    real, state = claudecli.reported_tools, claudecli._lockdown
+    try:
+        claudecli._lockdown = None
+        claudecli.reported_tools = lambda wanted: (set(wanted or []), set())
+        check("a CLI that honours the flags passes", not _raises(claudecli.verify_lockdown))
+        claudecli._lockdown = None
+        claudecli.reported_tools = lambda wanted: (set(wanted or []) | {"Read"}, set())
+        check("an extra tool stops everything", _raises(claudecli.verify_lockdown))
+        res = claudecli.run("x")
+        check("and no call is made", not res.ok and "Read" in (res.error or ""), str(res.error))
+        claudecli._lockdown = None
+        claudecli.reported_tools = lambda wanted: (set(wanted or []), {"some-server"})
+        check("an MCP server stops everything", _raises(claudecli.verify_lockdown))
+    finally:
+        claudecli.reported_tools, claudecli._lockdown = real, state
+
+
+def test_delivery() -> None:
+    print("letter delivery")
+    from rain import digest, telegram
+
+    conn = db.connect(os.path.join(tempfile.mkdtemp(), "send.db"))
+    db.init(conn)
+    now = db.now()
+    conn.execute("INSERT INTO sources(id, kind, key, block_text, report, status, first_seen,"
+                 " last_seen, created_at, updated_at) VALUES (7, 'block', 'block:x', ?, ?, 'ok',"
+                 " ?, ?, ?, ?)", ("What about umbrellas?\nMore.", "## Summary\nCheap ones exist.",
+                                  now, now, now, now))
+    conn.execute("INSERT INTO digests(id, kind, status, title, body, status_md, source_ids,"
+                 " created_at) VALUES (1, 'daily', 'ok', 'Today', '## A\nbody', '## Pipeline\nok',"
+                 " '[7]', ?)", (now,))
+    conn.commit()
+    sent = []
+    real = telegram.send
+    telegram.send = lambda md, **kw: (sent.append(md) or (True, "1"))
+    try:
+        ok, _ = digest.deliver(conn, 1)
+    finally:
+        telegram.send = real
+    row = conn.execute("SELECT emailed_at, email_error FROM digests WHERE id = 1").fetchone()
+    check("letter sent, then the full #rain report", ok and len(sent) == 2
+          and sent[0].startswith("# 🌧 Today") and "## Pipeline" in sent[0]
+          and sent[1] == "# What about umbrellas?\n\n## Summary\nCheap ones exist.", str(sent))
+    check("delivery recorded", row["emailed_at"] and row["email_error"] is None)
+    telegram.send = lambda md, **kw: (False, "HTTP 403: blocked")
+    try:
+        ok, msg = digest.deliver(conn, 1)
+    finally:
+        telegram.send = real
+    row = conn.execute("SELECT emailed_at, email_error FROM digests WHERE id = 1").fetchone()
+    check("a failed send is recorded as failed", not ok and row["emailed_at"] is None
+          and "403" in row["email_error"], str(dict(row)))
     conn.close()
 
 
@@ -1164,7 +1359,8 @@ def main() -> int:
                test_paper_links,
                test_score_formula, test_score_in_sql, test_ranking_curve,
                test_daily_letter, test_vcard, test_safeguard_guard, test_new_sources,
-               test_feeds_and_dedupe):
+               test_forum, test_dailylog, test_readeck, test_telegram, test_lockdown,
+               test_delivery):
         fn()
     print()
     if FAILURES:

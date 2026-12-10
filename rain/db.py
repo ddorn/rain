@@ -149,15 +149,16 @@ CREATE TABLE IF NOT EXISTS digests (
 );
 CREATE INDEX IF NOT EXISTS idx_digests_kind ON digests(kind, id);
 
--- Posts seen in followed RSS/Atom feeds, so each is ingested at most once.
-CREATE TABLE IF NOT EXISTS feed_items (
-    guid       TEXT PRIMARY KEY,
-    feed_url   TEXT NOT NULL,
-    url        TEXT,
-    title      TEXT,
-    published  TEXT,
-    source_id  INTEGER,                        -- NULL when too old to ingest
-    created_at TEXT NOT NULL
+-- What Readeck knows about each link: which bookmark holds its text, and its byline.
+CREATE TABLE IF NOT EXISTS readeck_items (
+    url         TEXT PRIMARY KEY,              -- normalised, the same as sources.key
+    bookmark_id TEXT NOT NULL,
+    title       TEXT,
+    authors     TEXT,                          -- "; "-separated
+    site        TEXT,
+    is_feed     INTEGER NOT NULL DEFAULT 0,    -- carries the label Miniflux pushes with
+    has_article INTEGER NOT NULL DEFAULT 0,
+    updated_at  TEXT NOT NULL
 );
 
 -- Persistent manual feed ordering: droplet pinned directly after another droplet.
@@ -180,11 +181,11 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "pipeline.daily_days": "14",
     "pipeline.pause_seconds": "5",
     "pipeline.max_sources_per_run": "40",
-    "pipeline.idle_days": "2",
+    # 0 = never idle. Upstream holds back the archive top-up when nothing was read on the
+    # website for this many days; this fork ships without the website, so nothing ever is.
+    "pipeline.idle_days": "0",
     "pipeline.topup_target": "5",
     "pipeline.topup_recency_ratio": "10",
-    "letters.email_to": config.EMAIL_TO,
-    "letters.email_from": "rain <onboarding@resend.dev>",
     "letters.daily_enabled": "1",
     "letters.essay_every_days": "7",
     "letters.essay_window_days": "180",
@@ -197,10 +198,6 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "pipeline.make_droplets": "1",
     # A daily run stops taking new sources after this long, so the letter is on time.
     "pipeline.max_minutes": "50",
-    "threat.enabled": "1",
-    "threat.high_tier": "3",
-    "threat.feeds": "",
-    "letters.feeds": "https://www.beren.io/feed.xml\nhttps://thezvi.substack.com/feed",
 }
 
 
@@ -270,9 +267,8 @@ def _migrate_columns(conn: sqlite3.Connection) -> None:
         "sources": {"author": "TEXT", "hidden_at": "TEXT",
                     "report": "TEXT",          # #rain: the deep-research report, markdown
                     "images": "TEXT",          # tweets: JSON list of local image paths
-                    "origin": "TEXT"},         # NULL = crashpad; else the feed's name
-        "digests": {"threat_tier": "INTEGER", "threat_json": "TEXT",
-                    "vcard_json": "TEXT"},       # daily: the #vcard shown atop it
+                    "origin": "TEXT"},         # NULL = saved by hand; else the feed's site
+        "digests": {"vcard_json": "TEXT"},     # daily: the vcard or highlight atop it
     }
     for table, columns in wanted.items():
         have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}

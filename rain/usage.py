@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import time
 import urllib.error
@@ -24,6 +25,9 @@ class Usage:
 
 
 def _access_token() -> str | None:
+    # A `claude setup-token` token lives in the environment, not in a file.
+    if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
+        return os.environ["CLAUDE_CODE_OAUTH_TOKEN"]
     try:
         creds = json.loads(config.CLAUDE_CREDENTIALS.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):

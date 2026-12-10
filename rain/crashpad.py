@@ -1,15 +1,16 @@
-"""Parse the Obsidian crashpad into dated blocks, URLs and #rain blocks."""
+"""Dated blocks, their URLs and their #rain and #vcard tags.
+
+Upstream rain parses one Obsidian note here. In this fork the blocks come from
+Readeck (`readeck.blocks`) and the daily log (`dailylog.load`); the block type, URL
+handling and tag helpers are shared by both."""
 from __future__ import annotations
 
 import hashlib
 import re
-import subprocess
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
-from . import config
 
 # A block starts at a line like "2026-08-11 @ 14:29" and runs to the next such line.
 HEADER_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}) @ (\d{1,2}:\d{2})[ \t]*$", re.MULTILINE)
@@ -38,6 +39,12 @@ class Block:
     text: str           # body, without the header line
     urls: list[str] = field(default_factory=list)
     is_rain: bool = False
+    uid: str = ""       # set when the time alone does not identify the block
+
+    @property
+    def key(self) -> str:
+        """What a #rain block is stored under."""
+        return f"block:{self.date}:{self.uid}" if self.uid else f"block:{self.at}"
 
     @property
     def at(self) -> str:
@@ -118,59 +125,6 @@ def parse(text: str) -> list[Block]:
             )
         )
     return blocks
-
-
-def load(path: Path | None = None) -> list[Block]:
-    p = Path(path or config.CRASHPAD)
-    if not p.exists():
-        raise FileNotFoundError(f"crashpad not found at {p}")
-    return parse(p.read_text(encoding="utf-8"))
-
-
-def sync_vault(timeout: int = 300) -> tuple[bool, str]:
-    """Run headless Obsidian sync (pull-only) in the vault directory."""
-    try:
-        proc = subprocess.run(
-            ["ob", "sync"],
-            cwd=str(config.VAULT),
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-    except FileNotFoundError:
-        return False, "`ob` binary not found on PATH"
-    except subprocess.TimeoutExpired:
-        return False, f"ob sync timed out after {timeout}s"
-    out = (proc.stdout or "") + (proc.stderr or "")
-    lines = out.strip().splitlines()
-    # A failed sync prints a long stack trace, so the tail alone is just node internals.
-    # Lead with the lines that say what went wrong.
-    errors = [l.strip() for l in lines
-              if re.search(r"(sync failed|sync error|error:|no longer exists)", l, re.I)
-              and not l.strip().startswith("at ")]
-    tail = "\n".join(lines[-8:])
-    failed = proc.returncode != 0 or any(re.search(r"sync failed", l, re.I) for l in lines)
-    if failed and errors:
-        return False, "\n".join(dict.fromkeys(errors))[:1000]
-    return not failed, tail
-
-
-def crashpad_freshness(path: Path | None = None) -> dict:
-    """When the on-disk crashpad last changed, and its newest block.
-
-    If sync silently stops, this is the only sign: the file stops moving.
-    """
-    p = Path(path or config.CRASHPAD)
-    if not p.exists():
-        return {"exists": False}
-    mtime = datetime.utcfromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
-    newest = None
-    try:
-        blocks = parse(p.read_text(encoding="utf-8"))
-        newest = max((b.at for b in blocks), default=None)
-    except OSError:
-        pass
-    return {"exists": True, "mtime": mtime, "newest_block": newest}
 
 
 def vcards(blocks: list[Block]) -> list[Block]:

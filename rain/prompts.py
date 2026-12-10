@@ -11,7 +11,7 @@ from . import config
 
 PROMPT_KEYS = ("prompt.url_droplets", "prompt.paper_mirror", "prompt.block_report",
                "prompt.report_droplets",
-               "prompt.newsletter", "prompt.feeds", "prompt.threat", "threat.framework",
+               "prompt.newsletter", "prompt.feeds",
                "prompt.essay_pick", "prompt.essay_write", "profile")
 
 PROMPT_META = {
@@ -42,18 +42,6 @@ PROMPT_META = {
         "help": "Sent to Claude Sonnet with a finished #rain report, to cut it into feed "
                 "droplets. Skipped while droplet generation is paused.",
         "placeholders": ["block_text", "report", "n_droplets"],
-    },
-    "prompt.threat": {
-        "label": "Threat assessment",
-        "help": "Sent to Claude Opus with web search every morning. Must return JSON with "
-                "the current tier and a list of facts, each with its tier and links.",
-        "placeholders": ["framework", "date", "previous", "reported", "feeds"],
-    },
-    "threat.framework": {
-        "label": "Threat framework (tiers and signals)",
-        "help": "The tiers, the signals that indicate each one, and the sources to check. "
-                "Injected into the threat assessment as {{framework}} and shown at /threat.",
-        "placeholders": [],
     },
     "prompt.newsletter": {
         "label": "Daily newsletter",
@@ -215,8 +203,7 @@ Return ONLY valid JSON, with no prose and no markdown fences, in exactly this sh
 
 FEEDS = """You are writing the "From your feeds" section of the reader's daily letter, for
 Rain, a personal reading tool. These are new posts from writers the reader follows by RSS.
-The reader has not read them; they want to know what each one says and whether to read
-it in full.
+The reader has not read them; they want to know what each one says.
 
 Here is the reader's profile. Use it to judge what matters to them, but never mention it:
 <profile>
@@ -414,134 +401,6 @@ Return ONLY valid JSON, no prose, no fences:
 {"droplets": [{"title": "...", "body": "...", "excerpt": "...", "links": [{"title": "...", "url": "..."}], "priority": 9}]}
 """
 
-THREAT_FRAMEWORK = """TIERS - Russian military threat to Estonia
-
-Tier 1 - Baseline hybrid pressure (the normal state since 2022)
-- GPS/GNSS jamming and spoofing over Estonia and the Baltic Sea
-- Short airspace violations; Russian aircraft flying without transponders near Vaindloo
-- Cyber attacks and DDoS on Estonian state or media sites
-- Sabotage attempts, arson or vandalism attributed to Russian services; arrests by KAPO
-- Undersea cable or pipeline damage in the Baltic; shadow-fleet tanker incidents
-- Disinformation campaigns, provocations on the Narva river (e.g. removal of buoys)
-- Hostile official rhetoric that stays rhetorical
-
-Tier 2 - Elevated hybrid escalation
-- Russia closing or restricting the border crossings at Narva, Koidula or Luhamaa
-- Repeated or prolonged violations of Estonian airspace by armed military aircraft; drones
-  entering NATO territory in the Baltics, Finland or Poland
-- Detention or abduction of Estonian officials, border guards or citizens
-- Serious sabotage of critical infrastructure (Estlink, Balticconnector, power grid, rail)
-- Instrumentalised migration pushed at the Estonian or Latvian border
-- An Estonian, Latvian or Lithuanian request for NATO Article 4 consultations
-- Senior Russian officials questioning Baltic sovereignty or announcing measures to
-  "protect compatriots" in Estonia
-- Unannounced snap exercises of Russian forces near the Estonian border
-
-Tier 3 - Serious: change in Russian military posture
-- Significant build-up of Russian ground forces in the Leningrad Military District, Pskov
-  (76th Guards Air Assault Division), Kaliningrad or Belarus, beyond announced exercises
-- Forces staying in place after a large exercise (Zapad-type) instead of returning
-- Mobilisation or call-ups targeted at the Leningrad Military District
-- A ceasefire or end of fighting in Ukraine that frees large forces, together with
-  redeployment towards the Baltic
-- Russia evacuating diplomats' families from Tallinn, closing its embassy, or expelling
-  Estonia's ambassador
-- NOTAMs closing airspace or sea areas near the Estonian border
-- Estonia raising the Defence Forces' readiness or calling up reservists beyond the
-  scheduled training cycle; NATO reinforcing the Baltics at short notice
-- The Estonian Foreign Intelligence Service (Välisluureamet) publicly assessing the
-  threat of military attack as raised
-
-Tier 4 - Severe: attack plausible within weeks
-- Foreign governments telling their citizens to leave Estonia (France Diplomatie
-  "départ recommandé", US State Department level 3-4, UK FCDO "leave now")
-- Airlines suspending flights to Tallinn; insurers pulling cover
-- Russian forces moving into assembly areas close to the border; bridging and logistics
-  moved forward
-- Estonia declaring a state of emergency or of heightened defence readiness
-- A Russian ultimatum to Estonia or NATO; an armed incident with casualties on the border
-- NATO moving to its highest readiness or preparing Article 5
-
-Tier 5 - Critical: active conflict
-- Armed attack on Estonian territory, including islands or Narva
-- NATO Article 5 invoked
-- Martial law or state of war declared in Estonia; airspace closed; mobilisation
-
-SOURCES TO CHECK (prefer primary and specialist sources over general news)
-- Estonian Foreign Intelligence Service (Välisluureamet, raport.valisluureamet.ee), its
-  director Ants Kiviselg's public statements
-- Estonian Defence Forces (mil.ee), Ministry of Defence (kaitseministeerium.ee),
-  Internal Security Service (KAPO, kapo.ee), Police and Border Guard (politsei.ee)
-- ERR News (news.err.ee), Postimees, Delfi Estonia
-- Black Bird Group (blackbirdgroup.substack.com, blackbirdgroup.fi)
-- Institute for the Study of War (understandingwar.org), ICDS Tallinn (icds.ee)
-- Yle (Finland), LSM (Latvia), LRT (Lithuania), Reuters, AP
-- Travel advice: France Diplomatie "Conseils aux voyageurs - Estonie", French embassy
-  in Tallinn, US State Department, UK FCDO
-- Estonian crisis information: kriis.ee
-"""
-
-THREAT = """You are keeping a daily, strictly factual watch on the Russian military threat
-to Estonia, for a reader who lives in Tallinn and will use it to decide whether to leave
-the country. Today is {{date}}.
-
-The framework of tiers and signals, and the sources to check:
-<framework>
-{{framework}}
-</framework>
-
-Yesterday's assessment (empty if this is the first one):
-<previous>
-{{previous}}
-</previous>
-
-Every fact already reported to the reader in the last 7 days:
-<reported>
-{{reported}}
-</reported>
-
-Items from the reader's news alerts, if any:
-<feeds>
-{{feeds}}
-</feeds>
-
-TASK
-
-1. Search the news for the last ~48 hours using WebSearch and WebFetch. Check the
-   specialist and official sources in the framework first, then general news. Search in
-   English, and also in Estonian and Russian where useful (e.g. "Välisluureamet",
-   "Kiviselg", "Narva piir", "Kaitsevägi").
-2. `new`: facts you found that match a signal in the framework AND have not already
-   been reported (see <reported>). A fact is something that happened or was officially
-   stated, with a date and a source - never a forecast, opinion or commentary. Open the
-   article before you cite it. Never repeat a story that was already reported. The only
-   exception is a genuine development in it (the border closure was extended, the
-   suspect was charged): then state only what changed, e.g. "Update: ...".
-3. `ongoing`: ONLY situations that are still happening now AND match a signal of Tier 2
-   or higher (e.g. a border crossing that is still closed), re-checked today. These are
-   what justify the current tier, so the reader sees why it is not 1. Never list past
-   one-off events (a sentencing, a statement, a single incursion) or Tier 1 background
-   (GPS jamming, routine travel advice) here. At Tier 1 this list is normally empty.
-4. Set the overall tier: the highest tier supported by facts currently in effect. A
-   single ambiguous report does not raise the tier; say "unconfirmed" in the fact if a
-   claim is not yet confirmed by an official or two independent sources.
-
-RULES
-- Facts only. Each fact is one plain sentence, e.g. "Russia closed the Narva-Ivangorod
-  border crossing to pedestrians." No adjectives, no speculation, no advice.
-- Every fact carries the tier of the signal it matches and at least one link you opened.
-- If nothing new happened, `new` is an empty list. That is a normal, good day - do not
-  pad it with old stories.
-
-OUTPUT
-Return ONLY valid JSON, no prose, no fences:
-{"tier": 1,
- "tier_reason": "one factual sentence: which facts in effect put it at this tier",
- "new": [{"fact": "...", "tier": 2, "date": "YYYY-MM-DD", "links": [{"title": "...", "url": "..."}]}],
- "ongoing": [{"fact": "...", "tier": 1, "since": "YYYY-MM-DD", "links": [{"title": "...", "url": "..."}]}]}
-"""
-
-# The real profile lives in profile.md (gitignored); this example stands in without one.
 PROFILE = config.read_profile("""**Work context**
 
 The reader is a software engineer working on machine learning infrastructure, with a \
@@ -563,8 +422,6 @@ DEFAULTS: dict[str, str] = {
     "prompt.paper_mirror": PAPER_MIRROR,
     "prompt.block_report": BLOCK_REPORT,
     "prompt.report_droplets": REPORT_DROPLETS,
-    "prompt.threat": THREAT,
-    "threat.framework": THREAT_FRAMEWORK,
     "prompt.newsletter": NEWSLETTER,
     "prompt.feeds": FEEDS,
     "prompt.essay_pick": ESSAY_PICK,

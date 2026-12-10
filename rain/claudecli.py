@@ -123,6 +123,82 @@ def _image_message(prompt: str, images: list[str]) -> str:
     return json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n"
 
 
+class LockdownError(RuntimeError):
+    """The CLI would hand the model tools it must not have."""
+
+
+def lockdown_flags(allowed_tools: list[str] | None) -> list[str]:
+    """Flags that leave the model exactly `allowed_tools`, and nothing else.
+
+    Every prompt carries text from the web, so what the model can do with it has to be
+    fixed here rather than hoped for. `--tools` is what removes a tool: `--allowedTools`
+    only pre-approves, and a tool that needs no approval (reading a file, say) would
+    still run. MCP servers, skills and commands are switched off, and `dontAsk` denies
+    whatever is not pre-approved instead of waiting on a prompt nobody will answer.
+    """
+    tools = ",".join(allowed_tools or [])
+    flags = ["--tools", tools, "--disallowedTools", "mcp__*", "--strict-mcp-config",
+             "--disable-slash-commands", "--no-session-persistence",
+             "--permission-mode", "dontAsk"]
+    if tools:
+        flags += ["--allowedTools", tools]
+    return flags
+
+
+def reported_tools(allowed_tools: list[str] | None) -> tuple[set[str], set[str]]:
+    """The (tools, MCP servers) the CLI says a session with these flags would have.
+
+    It prints them in its first stream event, before any request, so this needs neither
+    a login nor a model call.
+    """
+    cmd = [config.CLAUDE_BIN, "-p", "--model", "sonnet", *lockdown_flags(allowed_tools),
+           "--output-format", "stream-json", "--verbose"]
+    config.WORK_DIR.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=str(config.WORK_DIR)) as workdir:
+        try:
+            proc = subprocess.run(cmd, input="Reply OK.", capture_output=True, text=True,
+                                  timeout=120, cwd=workdir)
+        except (subprocess.TimeoutExpired, FileNotFoundError) as exc:
+            raise LockdownError(f"could not ask claude for its tools: {exc}") from None
+    for line in (proc.stdout or "").splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "system" \
+                and event.get("subtype") == "init":
+            servers = {str(s.get("name") if isinstance(s, dict) else s)
+                       for s in event.get("mcp_servers") or []}
+            return set(event.get("tools") or []), servers
+    raise LockdownError("claude printed no init event: "
+                        f"{(proc.stderr or proc.stdout or '').strip()[:300]}")
+
+
+_lockdown: str | None = None     # None = not checked yet, "" = verified, else the problem
+
+
+def verify_lockdown() -> None:
+    """Refuse to go on unless the CLI honours the lockdown flags.
+
+    The claude binary updates itself, so what a flag does today is checked once per
+    process rather than trusted from the day this was written.
+    """
+    global _lockdown
+    if _lockdown is None:
+        _lockdown = ""
+        try:
+            for wanted in ([], ["WebSearch", "WebFetch"]):
+                tools, servers = reported_tools(wanted)
+                if tools != set(wanted) or servers:
+                    raise LockdownError(
+                        f"claude would start with tools {sorted(tools)} and MCP servers "
+                        f"{sorted(servers)}, expected exactly {sorted(wanted)} and none")
+        except LockdownError as exc:
+            _lockdown = str(exc)
+    if _lockdown:
+        raise LockdownError(_lockdown)
+
+
 def run_json(prompt: str, **kwargs: Any) -> ClaudeResult:
     """Run expecting JSON, with one repair pass if the model's JSON does not parse.
 
@@ -165,11 +241,11 @@ def run(
     whose content carries each image as a block, labelled "[image N]" in order, so
     the prompt can cite them.
     """
-    cmd = [
-        config.CLAUDE_BIN,
-        "-p",
-        "--model", model,
-    ]
+    try:
+        verify_lockdown()
+    except LockdownError as exc:
+        return ClaudeResult(ok=False, error=f"not run: {exc}")
+    cmd = [config.CLAUDE_BIN, "-p", "--model", model, *lockdown_flags(allowed_tools)]
     payload = prompt
     if images:
         cmd += ["--input-format", "stream-json", "--output-format", "stream-json",
@@ -177,15 +253,8 @@ def run(
         payload = _image_message(prompt, images)
     else:
         cmd += ["--output-format", "json"]
-    if allowed_tools:
-        cmd += ["--allowedTools", ",".join(allowed_tools)]
-    else:
-        # No tools at all: pure text-in/text-out summarisation.
-        cmd += ["--allowedTools", ""]
 
     env = dict(os.environ)
-    env.setdefault("HOME", "/root")
-    env["PATH"] = env.get("PATH", "") + ":" + os.path.dirname(config.CLAUDE_BIN)
 
     config.WORK_DIR.mkdir(parents=True, exist_ok=True)
     # Run in an empty scratch dir so no project CLAUDE.md or files leak into context.

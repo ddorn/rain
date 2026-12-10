@@ -19,13 +19,22 @@ SECRETS_PATH = Path(os.environ.get("RAIN_SECRETS", ROOT / "secrets.env"))
 PRIVATE_PATH = Path(os.environ.get("RAIN_PRIVATE", ROOT / "private.env"))
 PROFILE_PATH = Path(os.environ.get("RAIN_PROFILE", ROOT / "profile.md"))
 
-VAULT = Path(os.environ.get("RAIN_VAULT", "/root/obsidian"))
-CRASHPAD = Path(os.environ.get("RAIN_CRASHPAD", VAULT / "crashpad" / "💨 Crashpad.md"))
+# Where links and feed posts come from. Loopback by default: Readeck's port is not
+# published beyond the host.
+READECK_URL = os.environ.get("RAIN_READECK_URL", "http://127.0.0.1:8070").rstrip("/")
+# The one vault file rain reads, for #rain and #vcard blocks. Unset = no log.
+DAILY_LOG = Path(os.environ["RAIN_DAILY_LOG"]) if os.environ.get("RAIN_DAILY_LOG") else None
 
-CLAUDE_BIN = os.environ.get("RAIN_CLAUDE_BIN", "/root/.local/bin/claude")
-CLAUDE_CREDENTIALS = Path(
-    os.environ.get("RAIN_CLAUDE_CREDENTIALS", "/root/.claude/.credentials.json")
-)
+CLAUDE_BIN = os.environ.get("RAIN_CLAUDE_BIN", "claude")
+# Only present with an interactive login. With a `claude setup-token` token in
+# CLAUDE_CODE_OAUTH_TOKEN there is no such file, and nothing reads or refreshes one.
+CLAUDE_CREDENTIALS = Path(os.environ.get(
+    "RAIN_CLAUDE_CREDENTIALS",
+    Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude")) / ".credentials.json"))
+# The day the setup-token token stops working (YYYY-MM-DD), so the letter can warn.
+CLAUDE_TOKEN_EXPIRES = os.environ.get("RAIN_CLAUDE_TOKEN_EXPIRES", "")
+# Pinged after a daily run: plain on success, with /fail otherwise. Unset = no ping.
+HEALTHCHECK_URL = os.environ.get("RAIN_HEALTHCHECK_URL", "").rstrip("/")
 
 PBKDF2_ITERATIONS = 240_000
 
@@ -53,12 +62,15 @@ def read_secrets() -> dict[str, str]:
     return _read_env(SECRETS_PATH)
 
 
+def secret(name: str) -> str | None:
+    """A secret from the environment (how systemd hands them over), else secrets.env."""
+    return os.environ.get(name) or read_secrets().get(name) or None
+
+
 _private = _read_env(PRIVATE_PATH)
 # Public URL of the site, used in letters and in the User-Agent rain fetches with.
 SITE = (os.environ.get("RAIN_SITE") or _private.get("RAIN_SITE")
         or "http://localhost:8000").rstrip("/")
-# Default recipient of the letters until one is saved on the letters page.
-EMAIL_TO = os.environ.get("RAIN_EMAIL_TO") or _private.get("RAIN_EMAIL_TO", "")
 
 
 def read_profile(fallback: str) -> str:

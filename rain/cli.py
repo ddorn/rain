@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import getpass
 import json
 import sys
+import urllib.request
 
-from . import config, crashpad, db, digest, pipeline, ranking, threat, usage
+from . import (claudecli, config, dailylog, db, digest, pipeline, ranking, readeck, telegram,
+               usage)
 
 
 def cmd_init(args) -> int:
@@ -32,10 +35,27 @@ def cmd_passwd(args) -> int:
     return 0
 
 
+def _ping(ok: bool) -> None:
+    """Tell healthchecks.io how the daily run went. Never raises: monitoring must not
+    turn a delivered letter into a failed unit."""
+    if not config.HEALTHCHECK_URL:
+        return
+    try:
+        urllib.request.urlopen(config.HEALTHCHECK_URL + ("" if ok else "/fail"), timeout=15)
+    except OSError as exc:
+        print(f"healthcheck ping failed: {type(exc).__name__}", file=sys.stderr)
+
+
 def cmd_run(args) -> int:
-    result = pipeline.run(
-        kind=args.kind, days=args.days, limit=args.limit, sync=not args.no_sync
-    )
+    config.ensure_dirs()
+    # Two runs at once would process the same sources twice and send two letters.
+    lock = open(config.DATA / "run.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("another rain run is in progress", file=sys.stderr)
+        return 1
+    result = pipeline.run(kind=args.kind, days=args.days, limit=args.limit)
     # The letter goes out after the daily run whatever happened in it: a failed or
     # stale pipeline is exactly what the status block at its foot is there to show.
     if args.kind == "daily" and not args.no_letters:
@@ -48,7 +68,13 @@ def cmd_run(args) -> int:
         finally:
             conn.close()
     print(json.dumps(result, indent=2, default=str))
-    return 0 if result["status"] == "ok" else 1
+    ok = result["status"] == "ok"
+    if args.kind == "daily" and not args.no_letters:
+        # The run counts as done only once Telegram has accepted the letter.
+        sent = (result.get("letters") or {}).get("daily_email")
+        ok = ok and bool(sent and sent[0])
+        _ping(ok)
+    return 0 if ok else 1
 
 
 def cmd_letter(args) -> int:
@@ -60,38 +86,74 @@ def cmd_letter(args) -> int:
                        (did,)).fetchone()
     print(json.dumps(dict(row), indent=2))
     # A failed daily letter still carries the pipeline status, so it is worth sending.
-    if args.email and (args.kind == "daily" or row["status"] == "ok"):
+    if args.send and (args.kind == "daily" or row["status"] == "ok"):
         ok, msg = digest.deliver(conn, did)
-        print(f"email: {'sent' if ok else 'FAILED'} ({msg})")
+        print(f"telegram: {'sent' if ok else 'FAILED'} ({msg})")
+    else:
+        print("\n" + digest.letter_markdown(row))
     return 0 if row["status"] != "failed" else 1
 
 
-def cmd_threat(args) -> int:
-    """Run the Russia -> Estonia assessment and print it; nothing is stored or sent."""
-    conn = db.connect()
-    db.init(conn)
-    a = threat.assess(conn)
-    print(threat.markdown(a, digest.SITE))
-    return 1 if a.get("error") else 0
-
-
 def cmd_send(args) -> int:
-    """(Re)send an existing letter by email."""
+    """(Re)send an existing letter to Telegram."""
     conn = db.connect()
     ok, msg = digest.deliver(conn, args.id)
-    print(f"email: {'sent' if ok else 'FAILED'} ({msg})")
+    print(f"telegram: {'sent' if ok else 'FAILED'} ({msg})")
     return 0 if ok else 1
 
 
-def cmd_sync(args) -> int:
-    ok, out = crashpad.sync_vault()
-    print(out)
-    return 0 if ok else 1
+def cmd_doctor(args) -> int:
+    """Check each outside dependency once, without writing a letter."""
+    failed = 0
+
+    def report(name: str, fn) -> None:
+        nonlocal failed
+        try:
+            print(f"  ok   {name}: {fn()}")
+        except Exception as exc:  # every check reports, whatever the others did
+            failed += 1
+            print(f"  FAIL {name}: {type(exc).__name__}: {exc}")
+
+    def claude_tools() -> str:
+        claudecli.verify_lockdown()
+        return "tools are exactly what rain asks for, no MCP servers"
+
+    def claude_login() -> str:
+        res = claudecli.run("Reply with the word OK.", model="sonnet", expect_json=False,
+                            timeout=120)
+        if not res.ok:
+            raise RuntimeError(res.error)
+        return f"answered ({res.model})"
+
+    def plan_usage() -> str:
+        u = usage.read()
+        if not u.ok:
+            raise RuntimeError(u.error)
+        return f"5-hour {u.five_hour:.0f}%, weekly {u.seven_day:.0f}%"
+
+    def telegram_send() -> str:
+        ok, msg = telegram.send("rain doctor: Telegram delivery works.")
+        if not ok:
+            raise RuntimeError(msg)
+        return "test message sent"
+
+    report("Readeck bookmarks", lambda: f"{len(readeck.bookmarks())} items")
+    report("Readeck highlights", lambda: f"{len(readeck.highlights())} highlights")
+    report("daily log", lambda: (f"{len(dailylog.load())} tagged blocks" if config.DAILY_LOG
+                                 else "not configured"))
+    report("claude lockdown", claude_tools)
+    report("claude login", claude_login)
+    report("plan usage", plan_usage)
+    if args.telegram:
+        report("Telegram", telegram_send)
+    return 1 if failed else 0
 
 
 def cmd_scan(args) -> int:
-    """Parse the crashpad and report what rain would pick up, without calling Claude."""
-    blocks = crashpad.load()
+    """List what rain would pick up from Readeck and the daily log, without calling Claude."""
+    conn = db.connect()
+    db.init(conn)
+    blocks = pipeline.load_blocks(conn, {})
     since = args.since
     urls, rain_blocks, scanned = set(), [], 0
     for b in blocks:
@@ -160,26 +222,25 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--kind", default="daily", choices=["daily", "backfill", "manual"])
     p.add_argument("--days", type=int, default=None, help="only sources seen in the last N days")
     p.add_argument("--limit", type=int, default=None, help="max sources this run")
-    p.add_argument("--no-sync", action="store_true", help="skip `ob sync`")
     p.add_argument("--no-letters", action="store_true",
                    help="do not write the daily letter / essay after a daily run")
     p.set_defaults(func=cmd_run)
 
     p = sub.add_parser("letter", help="write a daily letter or an essay now")
     p.add_argument("kind", choices=["daily", "essay"])
-    p.add_argument("--email", action="store_true", help="also send it")
+    p.add_argument("--send", action="store_true",
+                   help="send it to Telegram instead of printing it")
     p.set_defaults(func=cmd_letter)
 
-    sub.add_parser("threat", help="run the Russia -> Estonia watch and print it").set_defaults(
-        func=cmd_threat)
-
-    p = sub.add_parser("send", help="email an existing letter")
+    p = sub.add_parser("send", help="send an existing letter to Telegram")
     p.add_argument("id", type=int)
     p.set_defaults(func=cmd_send)
 
-    sub.add_parser("sync", help="run ob sync only").set_defaults(func=cmd_sync)
+    p = sub.add_parser("doctor", help="check Readeck, the daily log, claude and Telegram")
+    p.add_argument("--telegram", action="store_true", help="also send a test message")
+    p.set_defaults(func=cmd_doctor)
 
-    p = sub.add_parser("scan", help="parse the crashpad without calling Claude")
+    p = sub.add_parser("scan", help="list what would be picked up, without calling Claude")
     p.add_argument("--since", help="YYYY-MM-DD")
     p.add_argument("-v", "--verbose", action="store_true")
     p.set_defaults(func=cmd_scan)

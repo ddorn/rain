@@ -1,7 +1,7 @@
 [project]
 name = "rain"
 version = "0.1.0"
-description = "A personalized feed brewed from the Obsidian crashpad"
+description = "A daily letter brewed from Readeck and a daily log"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115",

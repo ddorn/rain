@@ -21,7 +21,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import claudecli, config, crashpad, db, mailer, mdlite, pipeline, prompts, threat, usage
+from . import (claudecli, config, crashpad, dailylog, db, mdlite, pipeline, prompts, readeck,
+               telegram, usage)
 
 SITE = config.SITE
 
@@ -205,12 +206,17 @@ def _source_doc(conn: sqlite3.Connection, s: sqlite3.Row, limit: int) -> str:
 
 # --- pipeline status ----------------------------------------------------------
 
-LOGIN_WARN_DAYS = 5
+LOGIN_WARN_DAYS = 14
 
 
 def claude_login_expiry() -> datetime | None:
-    """When the CLI's refresh token dies. Renewals do not extend it, so after this date
-    every call fails until someone logs in again."""
+    """When the Claude credential dies: the setup-token token's stated last day, or an
+    interactive login's refresh token. After this date every call fails."""
+    if config.CLAUDE_TOKEN_EXPIRES:
+        try:
+            return datetime.strptime(config.CLAUDE_TOKEN_EXPIRES, "%Y-%m-%d")
+        except ValueError:
+            return None
     try:
         o = json.loads(config.CLAUDE_CREDENTIALS.read_text(encoding="utf-8"))["claudeAiOauth"]
         return datetime.utcfromtimestamp(int(o["refreshTokenExpiresAt"]) / 1000)
@@ -227,7 +233,7 @@ def pipeline_status(conn: sqlite3.Connection) -> dict:
             stats = json.loads(last["stats"])
         except json.JSONDecodeError:
             stats = {}
-    fresh = stats.get("crashpad") or crashpad.crashpad_freshness()
+    fresh = stats.get("crashpad") or readeck.freshness()
     problems = []
     if last is None:
         problems.append("the pipeline has never run")
@@ -237,20 +243,22 @@ def pipeline_status(conn: sqlite3.Connection) -> dict:
         started = datetime.strptime(last["started_at"], "%Y-%m-%d %H:%M:%S")
         if _utcnow() - started > timedelta(hours=36):
             problems.append(f"no run since {last['started_at'][:16]} UTC")
-    if stats.get("sync_ok") is False:
-        problems.append(f"vault sync failed: {stats.get('sync_error', '')}")
+    if stats.get("daily_log_error"):
+        problems.append(f"the daily log could not be read: {stats['daily_log_error']}")
+    if stats.get("usage_unavailable"):
+        problems.append("plan usage could not be read, so the usage caps were not enforced")
     newest = fresh.get("newest_block")
-    if newest:
+    if fresh.get("exists") is False:
+        problems.append(f"Readeck could not be read: {fresh.get('error', '')}".strip())
+    elif newest:
         age = _utcnow() - datetime.strptime(newest, "%Y-%m-%d %H:%M")
         if age > timedelta(days=CRASHPAD_STALE_DAYS):
-            problems.append(f"the newest crashpad entry rain can see is from {newest} "
-                            f"({age.days} days ago) - is sync working?")
-    elif fresh.get("exists") is False:
-        problems.append("the crashpad file is missing")
+            problems.append(f"the newest Readeck item is from {newest} ({age.days} days "
+                            "ago) - is Miniflux still pushing?")
     login_expiry = claude_login_expiry()
     if login_expiry and login_expiry - _utcnow() < timedelta(days=LOGIN_WARN_DAYS):
-        problems.append(f"the Claude login on the server expires {login_expiry:%Y-%m-%d %H:%M} "
-                        "UTC - ssh in, run `claude` and `/login` before then")
+        problems.append(f"the Claude token expires {login_expiry:%Y-%m-%d} - make a new "
+                        "one with `claude setup-token` before then")
     calls = conn.execute("SELECT ok, error FROM claude_calls ORDER BY id DESC LIMIT 5").fetchall()
     if calls and not any(c["ok"] for c in calls):
         problems.append(f"the last {len(calls)} Claude calls all failed: "
@@ -285,14 +293,11 @@ def status_markdown(st: dict) -> str:
             f"{s.get('droplets', 0)} droplets"
             + (f" · {s['new_url_sources']} new links found"
                if "new_url_sources" in s else ""))
-        if "sync_ok" in s:
-            lines.append(f"- Vault sync: {'ok' if s['sync_ok'] else 'FAILED'}")
     c = st["crashpad"]
     if c.get("exists"):
-        lines.append(f"- Newest crashpad entry: {c.get('newest_block') or '?'} "
-                     f"(file changed {c.get('mtime')} UTC)")
+        lines.append(f"- Newest Readeck item: {c.get('newest_block') or '?'} UTC")
     if st.get("login_expiry"):
-        lines.append(f"- Claude login valid until {st['login_expiry']:%Y-%m-%d}")
+        lines.append(f"- Claude token valid until {st['login_expiry']:%Y-%m-%d}")
     lines.append(f"- Waiting to be processed: {st['backlog']} · unread droplets: "
                  f"{st['unread']}")
     return "\n".join(lines)
@@ -320,11 +325,29 @@ def pick_vcard(conn: sqlite3.Connection, blocks: list[crashpad.Block] | None = N
     """
     if blocks is None:
         try:
-            blocks = crashpad.load()
+            blocks = dailylog.load()
         except (OSError, UnicodeDecodeError):
             return None
-    cards = {f"{b.at} {b.text_hash}": b for b in crashpad.vcards(blocks)
-             if crashpad.vcard_text(b)}
+    cards = {f"{b.at} {b.text_hash}": {"text": crashpad.vcard_text(b), "date": b.date}
+             for b in crashpad.vcards(blocks) if crashpad.vcard_text(b)}
+    return _draw(conn, cards, rng)
+
+
+def pick_highlight(conn: sqlite3.Connection, rng: random.Random | None = None) -> dict | None:
+    """One Readeck highlight, resurfaced: the same shuffle without repeats as vcards."""
+    try:
+        rows = readeck.highlights()
+    except readeck.ReadeckError:
+        return None
+    cards = {f"hl:{h.get('id')}": {"text": h["text"].strip(), "date": (h.get("created") or "")[:10],
+                                   "title": (h.get("bookmark_title") or "").strip(),
+                                   "url": h.get("bookmark_url") or ""}
+             for h in rows if h.get("id") and (h.get("text") or "").strip()}
+    return _draw(conn, cards, rng)
+
+
+def _draw(conn: sqlite3.Connection, cards: dict[str, dict],
+          rng: random.Random | None = None) -> dict | None:
     if not cards:
         return None
     history = _vcard_history(conn)
@@ -336,8 +359,7 @@ def pick_vcard(conn: sqlite3.Connection, blocks: list[crashpad.Block] | None = N
         # Start the new round anywhere but on yesterday's card.
         left = [k for k in cards if k != history[0].get("key")] or list(cards)
     key = (rng or random).choice(sorted(left))
-    b = cards[key]
-    return {"key": key, "text": crashpad.vcard_text(b), "date": b.date, "round": rnd}
+    return {**cards[key], "key": key, "round": rnd}
 
 
 def _vcard(d: sqlite3.Row | dict) -> dict | None:
@@ -466,7 +488,7 @@ def rain_section(rows: list[sqlite3.Row]) -> str:
         lines.append(f"### {first}")
         if summary:
             lines.append(summary)
-        lines.append(f"[Read the full report]({SITE}/reports/{s['id']})")
+        lines.append("*The full report follows this letter.*")
         lines.append("")
     return "\n".join(lines).strip()
 
@@ -521,16 +543,9 @@ def write_daily(conn: sqlite3.Connection, run_id: int | None = None) -> int:
     settled = ok + [r for r in unresolved
                     if r["status"] == "failed" and r["attempts"] >= pipeline.MAX_ATTEMPTS]
     st = pipeline_status(conn)
-    vcard = pick_vcard(conn)
-
-    watch = None
-    if db.get_setting(conn, "threat.enabled", "1") == "1":
-        watch = threat.assess(conn, run_id)
-        if watch.get("error"):
-            st["ok"] = False
-            st["problems"].append(f"the Russia → Estonia assessment failed: {watch['error'][:200]}")
-    high = bool(watch and not watch.get("error") and watch["tier"] >= threat.high_tier(conn))
-    watch_md = threat.markdown(watch, SITE) if watch else ""
+    # A note of your own values opens the letter when the log has any; until then,
+    # a highlight from the archive does.
+    vcard = pick_vcard(conn) or pick_highlight(conn)
 
     status_md = "\n\n".join(x for x in (_unresolved_markdown(unresolved),
                                         status_markdown(st)) if x)
@@ -539,10 +554,8 @@ def write_daily(conn: sqlite3.Connection, run_id: int | None = None) -> int:
     base = dict(kind="daily", status_md=status_md, period_start=period_start,
                 period_end=period_end, run_id=run_id,
                 source_ids=json.dumps([r["id"] for r in settled]),
-                threat_tier=watch.get("tier") if watch else None,
-                threat_json=json.dumps(watch) if watch and not watch.get("error") else None,
                 vcard_json=json.dumps(vcard) if vcard else None)
-    cost = (watch or {}).get("cost_usd") or 0.0
+    cost = 0.0
 
     feeds_md = ""
     if followed and not _limits_block(conn):
@@ -550,14 +563,10 @@ def write_daily(conn: sqlite3.Connection, run_id: int | None = None) -> int:
         cost += feeds_cost
 
     def compose(commentary: str) -> str:
-        # A high tier leads the letter; otherwise the watch sits below the reading as
-        # general awareness.
-        parts = [watch_md if high else "", commentary, feeds_md, rain_section(blocks),
-                 "" if high else watch_md]
-        return "\n\n".join(p for p in parts if p)
+        return "\n\n".join(p for p in (commentary, feeds_md, rain_section(blocks)) if p)
 
     def title_for(default: str) -> str:
-        return threat.headline(watch) if high else default
+        return default
 
     if not reading:
         title = ("From your feeds" if feeds_md else "Your #rain answers" if blocks else
@@ -719,60 +728,54 @@ def sources_for(conn: sqlite3.Connection, d: sqlite3.Row | dict) -> list[dict]:
     return sorted((dict(r) for r in rows), key=lambda r: order.get(r["id"], 0))
 
 
-EMAIL_CSS = (
-    # Apple Mail and iOS load the site's font; Gmail and Outlook fall back to Georgia.
-    f"@font-face{{font-family:'BioRhyme';font-weight:400;"
-    f"src:url('{SITE}/static/fonts/biorhyme-400.woff2') format('woff2')}}"
-    "body{margin:0;background:#f7f5f0;color:#191817;font-family:Georgia,serif;"
-    "font-size:17px;line-height:1.6}"
-    ".wrap{max-width:640px;margin:0 auto;padding:24px 18px}"
-    "h1{font-size:26px;line-height:1.25;margin:0 0 6px}"
-    "h3,h4{font-size:20px;margin:28px 0 8px;line-height:1.3}"
-    "a{color:#2f5d78}"
-    "blockquote{margin:12px 0;padding-left:12px;border-left:3px solid #d8e2e8;"
-    "color:#55514b;font-style:italic}"
-    ".meta{color:#8a847b;font-size:13px;font-family:Helvetica,Arial,sans-serif;"
-    "margin-bottom:22px}"
-    ".vcard{margin:4px 0 30px;padding:20px 22px;background:#fffefb;"
-    "border-left:3px solid #2f5d78;border-radius:2px}"
-    ".vcard-text{font-family:'BioRhyme',Georgia,serif;font-size:19px;line-height:1.55;"
-    "color:#191817}"
-    ".vcard-text p{margin:0 0 8px}.vcard-text ul{margin:4px 0 8px;padding-left:20px}"
-    ".vcard-date{margin-top:10px;font-family:Helvetica,Arial,sans-serif;font-size:12px;"
-    "letter-spacing:.06em;text-transform:uppercase;color:#8a847b}"
-    ".status{margin-top:34px;padding-top:6px;border-top:1px solid #e2ded4;"
-    "font-family:Helvetica,Arial,sans-serif;font-size:14px;color:#55514b}"
-)
+def card_markdown(d: sqlite3.Row | dict) -> str:
+    """The vcard or resurfaced highlight that opens a letter, as markdown."""
+    v = _vcard(d)
+    if not v:
+        return ""
+    quote = "\n".join(f"> {line}" for line in v["text"].splitlines() if line.strip())
+    if v.get("title") and str(v.get("url", "")).startswith("http"):
+        where = f"[{v['title']}]({v['url']})"
+    else:
+        where = v.get("title") or ""
+    when = vcard_date(v)
+    credit = ", ".join(x for x in (where, f"highlighted {when}" if where and when else when) if x)
+    return quote + (f"\n\n*{credit}*" if credit else "")
 
 
-def email_html(d: sqlite3.Row | dict) -> str:
-    kind = "Essay" if d["kind"] == "essay" else "Daily letter"
-    url = f"{SITE}/letters/{d['id']}"
-    status = (f'<div class="status">{mdlite.render(d["status_md"])}</div>'
-              if d["status_md"] else "")
-    return (
-        f'<!doctype html><html><head><meta charset="utf-8"><style>{EMAIL_CSS}</style>'
-        f'</head><body><div class="wrap">{vcard_html(d)}'
-        f'<h1>{html.escape(d["title"] or kind)}</h1>'
-        f'<div class="meta">rain · {kind} · {d["created_at"][:10]} · '
-        f'<a href="{url}">read on the site</a></div>'
-        + (f'<p style="color:#b03a3a">⚠️ {html.escape(d["error"])}</p>' if d["error"] else "")
-        + f'{mdlite.render(d["body"] or "")}{status}</div></body></html>'
-    )
+def letter_markdown(d: sqlite3.Row | dict) -> str:
+    """The whole letter as it is sent: title, opening card, body, status."""
+    kind = "essay" if d["kind"] == "essay" else "letter"
+    head = f"# 🌧 {d['title'] or kind}\n\n*rain {kind} · {d['created_at'][:10]}*"
+    error = f"⚠️ {d['error']}" if d["error"] else ""
+    return "\n\n".join(x for x in (head, card_markdown(d), error, d["body"] or "",
+                                    d["status_md"] or "") if x)
+
+
+def reports_for(conn: sqlite3.Connection, d: sqlite3.Row | dict) -> list[str]:
+    """The full #rain reports a letter summarises, each as its own message."""
+    out = []
+    for s in sources_for(conn, d):
+        row = conn.execute("SELECT block_text, report FROM sources WHERE id = ? "
+                           "AND kind = 'block' AND report IS NOT NULL", (s["id"],)).fetchone()
+        if row and row["report"].strip():
+            first = (row["block_text"] or "#rain").strip().splitlines()[0][:160]
+            out.append(f"# {first}\n\n{row['report'].strip()}")
+    return out
 
 
 def deliver(conn: sqlite3.Connection, digest_id: int) -> tuple[bool, str]:
     d = conn.execute("SELECT * FROM digests WHERE id = ?", (digest_id,)).fetchone()
     if d is None:
         return False, "no such letter"
-    prefix = "rain essay" if d["kind"] == "essay" else "rain"
-    ok, msg = mailer.send(
-        to=db.get_setting(conn, "letters.email_to"),
-        sender=db.get_setting(conn, "letters.email_from"),
-        subject=f"{prefix}: {d['title']}",
-        html=email_html(d),
-        text=full_markdown(d) + f"\n\n{SITE}/letters/{d['id']}",
-    )
+    ok, msg = telegram.send(letter_markdown(d))
+    if ok:
+        for report in reports_for(conn, d):
+            sent, why = telegram.send(report)
+            if not sent:
+                ok, msg = False, f"letter sent, a #rain report was not: {why}"
+                break
+    # The columns keep upstream's names; "emailed" here means sent to Telegram.
     conn.execute("UPDATE digests SET emailed_at = ?, email_error = ? WHERE id = ?",
                  (db.now() if ok else None, None if ok else msg[:500], digest_id))
     conn.commit()

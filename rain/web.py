@@ -20,7 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 
-from . import charts, config, crashpad, db, digest, mdlite, pipeline, prompts, ranking, threat
+from . import charts, config, crashpad, dailylog, db, digest, mdlite, pipeline, prompts, ranking
 
 HERE = Path(__file__).parent
 TEMPLATES = Jinja2Templates(directory=str(HERE / "templates"))
@@ -777,7 +777,7 @@ LATEST_ENTRIES = 80
 def _latest_entries(conn: sqlite3.Connection, order: list[int]) -> tuple[list[dict], str | None]:
     """The newest crashpad entries, each with what rain made of it."""
     try:
-        blocks = crashpad.load()
+        blocks = dailylog.load()
     except (FileNotFoundError, OSError) as exc:
         return [], str(exc)
     entries: list[dict] = []
@@ -1033,22 +1033,3 @@ def report_page(request: Request, source_id: int, conn: sqlite3.Connection = Dep
     })
 
 
-@app.get("/threat", response_class=HTMLResponse)
-def threat_page(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
-    history = []
-    for r in conn.execute("SELECT id, created_at, threat_tier, threat_json FROM digests "
-                          "WHERE threat_tier IS NOT NULL ORDER BY id DESC LIMIT 60"):
-        try:
-            a = json.loads(r["threat_json"] or "{}")
-        except json.JSONDecodeError:
-            a = {}
-        history.append({"id": r["id"], "date": r["created_at"][:10], "tier": r["threat_tier"],
-                        "reason": a.get("tier_reason", ""), "new": len(a.get("new") or [])})
-    latest = threat.previous(conn)
-    return TEMPLATES.TemplateResponse(request, "threat.html", {
-        "latest_html": mdlite.render(threat.markdown(latest, "")) if latest else "",
-        "history": history,
-        "framework": pipeline.prompt_for(conn, "threat.framework"),
-        "names": threat.TIER_NAMES,
-        "high": threat.high_tier(conn),
-    })

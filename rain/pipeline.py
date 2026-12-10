@@ -1,6 +1,7 @@
 """The daily rain job: sync, parse, fetch, generate droplets, store."""
 from __future__ import annotations
 
+import difflib
 import json
 import random
 import sqlite3
@@ -9,7 +10,8 @@ import traceback
 from datetime import datetime, timedelta
 from typing import Any
 
-from . import claudecli, config, crashpad, db, feeds, fetch, prompts, ranking, twitter, usage
+from . import (claudecli, config, crashpad, dailylog, db, fetch, prompts, ranking, readeck,
+               twitter, usage)
 
 EXCERPT_BASE = 3
 EXCERPT_CHARS_PER_EXTRA = 30_000
@@ -60,7 +62,9 @@ def ingest_crashpad(conn: sqlite3.Connection, blocks: list[crashpad.Block],
             body = crashpad.rain_block_prompt_text(block)
             if not body:
                 continue
-            key = f"block:{block.at}"
+            key = block.key
+            if _is_edit(conn, key, block.date, body):
+                continue
             created = _upsert_source(
                 conn, kind="block", key=key, url=None, block_text=body,
                 text_hash=block.text_hash, at=block.at,
@@ -69,6 +73,22 @@ def ingest_crashpad(conn: sqlite3.Connection, blocks: list[crashpad.Block],
             stats["new_mentions"] += int(_add_mention(conn, key, block.at))
     conn.commit()
     return stats
+
+
+def _is_edit(conn: sqlite3.Connection, key: str, date: str, body: str) -> bool:
+    """A #rain block that is only a reworded copy of one already taken that day.
+
+    Daily-log blocks are keyed by their wording, so fixing a typo in a request would
+    otherwise read as a new request and buy a second research run.
+    """
+    for row in conn.execute(
+            "SELECT key, block_text FROM sources WHERE kind = 'block' AND first_seen LIKE ?",
+            (f"{date}%",)):
+        if row["key"] == key:
+            return False
+        if difflib.SequenceMatcher(None, row["block_text"] or "", body).ratio() >= 0.8:
+            return True
+    return False
 
 
 def _upsert_source(conn: sqlite3.Connection, *, kind: str, key: str, url: str | None,
@@ -150,8 +170,8 @@ def unseen_candidates(conn: sqlite3.Connection,
             note("url", url, block.at, url=url, block_text=None, text_hash=None)
         if block.is_rain:
             body = crashpad.rain_block_prompt_text(block)
-            if body:
-                note("block", f"block:{block.at}", block.at, url=None,
+            if body and not _is_edit(conn, block.key, block.date, body):
+                note("block", block.key, block.at, url=None,
                      block_text=body, text_hash=block.text_hash)
 
     for c in cands.values():
@@ -208,6 +228,10 @@ def topup_from_archive(conn: sqlite3.Connection, blocks: list[crashpad.Block], n
             _upsert_source(conn, kind=c["kind"], key=c["key"], url=c["url"],
                            block_text=c["block_text"], text_hash=c["text_hash"], at=at)
             _add_mention(conn, c["key"], at)
+        # The letter covers what was mentioned in the last few days. A link pulled from
+        # the archive keeps its own dates, so it also gets a mention now: that is the
+        # day it became new to the reader.
+        _add_mention(conn, c["key"], db.now()[:16])
     conn.commit()
     return picked
 
@@ -313,7 +337,14 @@ def process_url_source(conn: sqlite3.Connection, source: sqlite3.Row, run_id: in
     if twitter.tweet_id(url):
         return process_tweet_source(conn, source, run_id)
     min_chars = db.get_int(conn, "pipeline.min_content_chars", 1500)
-    got = fetch.fetch_any(url, min_chars=min_chars)
+    item = readeck.lookup(conn, url)
+    got = readeck.article(item, min_chars=min_chars) if item else fetch.Fetched(ok=False)
+    if not got.ok:
+        # Readeck has only a stub (a paywall, a JS-only page): try rain's own readers.
+        got = fetch.fetch_any(url, min_chars=min_chars)
+    elif fetch.paper_pdf_url(url):
+        # An abstract page: Readeck has the abstract, the paper is one known URL away.
+        got = fetch.attach_paper(url, got, min_chars=min_chars)
     paper = got.paper_url
     if got.paper_missing:
         got, paper = find_paper_mirror(conn, source, run_id, got, min_chars)
@@ -325,8 +356,8 @@ def process_url_source(conn: sqlite3.Connection, source: sqlite3.Row, run_id: in
     path = config.CONTENT_DIR / f"source-{source['id']}.md"
     path.write_text(got.markdown, encoding="utf-8")
 
-    # The readable text has no byline, so the author has to come from the raw markup.
-    meta = fetch.fetch_page_meta(url)
+    # The readable text has no byline; Readeck kept it when it read the page.
+    meta = readeck.meta(item) if item else fetch.PageMeta()
 
     if not make_droplets(conn):
         author = got.author or ", ".join(meta.authors[:2]) or None
@@ -569,8 +600,22 @@ def _check_limits(conn: sqlite3.Connection, run_id: int) -> None:
         raise Aborted(f"weekly limit at {u.seven_day:.0f}% (cap {max_7d:.0f}%)")
 
 
+def load_blocks(conn: sqlite3.Connection, stats: dict[str, Any]) -> list[crashpad.Block]:
+    """Everything rain can draw on: Readeck's bookmarks and the daily log's tagged blocks."""
+    items = readeck.bookmarks()
+    readeck.remember(conn, items)
+    stats["crashpad"] = readeck.freshness(items)
+    try:
+        log = dailylog.load()
+    except (OSError, UnicodeDecodeError) as exc:
+        # The links still deserve their run; the letter's status block reports this.
+        stats["daily_log_error"] = f"{type(exc).__name__}: {exc}"[:300]
+        log = []
+    return readeck.blocks(items) + log
+
+
 def run(kind: str = "daily", *, days: int | None = None, limit: int | None = None,
-        sync: bool = True, conn: sqlite3.Connection | None = None) -> dict:
+        conn: sqlite3.Connection | None = None) -> dict:
     """Execute a full pass. Returns the run stats."""
     config.ensure_dirs()
     owns_conn = conn is None
@@ -598,18 +643,11 @@ def run(kind: str = "daily", *, days: int | None = None, limit: int | None = Non
             db.log(conn, run_id, "info",
                    f"usage before: 5h {before.five_hour:.0f}%, 7d {before.seven_day:.0f}%")
 
-        if sync:
-            ok, out = crashpad.sync_vault()
-            stats["sync_ok"] = ok
-            db.log(conn, run_id, "info" if ok else "error", f"ob sync: {out or 'no output'}")
-            if not ok:
-                stats["sync_error"] = (out or "unknown error")[:500]
-                db.log(conn, run_id, "error",
-                       "vault sync FAILED - continuing with a stale on-disk crashpad")
-        stats["crashpad"] = crashpad.crashpad_freshness()
-
-        blocks = crashpad.load()
-        db.log(conn, run_id, "info", f"parsed {len(blocks)} crashpad blocks")
+        claudecli.verify_lockdown()
+        blocks = load_blocks(conn, stats)
+        db.log(conn, run_id, "info", f"loaded {len(blocks)} blocks from Readeck and the daily log")
+        if stats.get("daily_log_error"):
+            db.log(conn, run_id, "error", f"daily log unreadable: {stats['daily_log_error']}")
 
         if days is None:
             # A daily run looks at a recent window only. Without this it would sweep in
@@ -634,12 +672,8 @@ def run(kind: str = "daily", *, days: int | None = None, limit: int | None = Non
                f"{ingest['new_block_sources']} new #rain blocks, "
                f"{ingest['new_mentions']} mentions")
 
-        followed = feeds.ingest(conn)
-        stats["feed_posts"] = followed["feed_posts"]
-        db.log(conn, run_id, "info",
-               f"feeds: {followed['feed_posts']} new post(s) from {followed['feeds']} feed(s)")
-        for err in followed["feed_errors"]:
-            db.log(conn, run_id, "warn", f"feed unreadable: {err}")
+        # Sources created just now get their feed origin, which the letter sorts by.
+        readeck.mark_feed_origins(conn)
 
         if limit is None:
             limit = db.get_int(conn, "pipeline.max_sources_per_run", 40)
@@ -723,7 +757,7 @@ def run(kind: str = "daily", *, days: int | None = None, limit: int | None = Non
             if i < len(todo) and pause:
                 time.sleep(pause)
 
-    except Aborted as exc:
+    except (Aborted, claudecli.LockdownError) as exc:
         status, error = "aborted", str(exc)
         db.log(conn, run_id, "warn", f"aborted: {exc}")
     except Exception as exc:
