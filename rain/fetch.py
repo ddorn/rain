@@ -88,36 +88,6 @@ def _clean(value: str) -> str:
     return re.sub(r"\s+", " ", html_mod.unescape(value or "")).strip()
 
 
-def fetch_page_meta(url: str, *, timeout: int = 25) -> PageMeta:
-    """Read byline metadata straight from the page's HTML.
-
-    r.jina.ai returns readable prose but drops the byline, so the author has to come
-    from the original markup. Failures are silent: this is a hint, not a requirement.
-    """
-    # arXiv PDFs carry no metadata; the abstract page for the same ID does.
-    probe = re.sub(r"/pdf/([^/?#]+?)(v\d+)?(\.pdf)?$", r"/abs/\1\2", url) \
-        if "arxiv.org/pdf/" in url else url
-    raw = _fetch_html(probe, timeout=timeout)
-    return parse_page_meta(raw) if raw else PageMeta()
-
-
-def _fetch_html(url: str, *, timeout: int = 25, limit: int = 600_000) -> str:
-    """The page's raw HTML straight from the site, or "" on any failure or non-HTML."""
-    try:
-        req = urllib.request.Request(
-            url, headers={"User-Agent": BROWSER_UA, "Accept": "text/html,*/*"}
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            ctype = (resp.headers.get("Content-Type") or "").lower()
-            if "html" not in ctype:
-                return ""
-            # Capped so a huge page stays cheap; the head and body links are near the top.
-            return resp.read(limit).decode("utf-8", errors="replace")
-    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError,
-            ValueError):
-        return ""
-
-
 def parse_page_meta(raw: str) -> PageMeta:
     """Pull byline metadata out of raw HTML."""
     meta = PageMeta()
@@ -222,46 +192,27 @@ def paper_pdf_url(url: str) -> str | None:
 
     parts = urlsplit(url)
     host, path, qs = parts.netloc.lower(), parts.path, parse_qs(parts.query)
+
+    def on(*domains: str) -> bool:
+        return any(host == d or host.endswith("." + d) for d in domains)
+
     m = re.match(r"/(?:abs|html)/([^?#]+?)/?$", path)
-    if host.endswith(("arxiv.org", "alphaxiv.org")) and m:
+    if on("arxiv.org", "alphaxiv.org") and m:
         return f"https://arxiv.org/pdf/{m.group(1)}"
-    if host.endswith("openreview.net") and path.startswith("/forum") and qs.get("id"):
+    if on("openreview.net") and path.startswith("/forum") and qs.get("id"):
         return f"https://openreview.net/pdf?id={qs['id'][0]}"
-    if host.endswith(("biorxiv.org", "medrxiv.org")) and "/content/" in path:
+    if on("biorxiv.org", "medrxiv.org") and "/content/" in path:
         base = re.sub(r"(\.full|\.abstract)?/?$", "", path)
         return f"https://{host}{base}.full.pdf"
     if host == "aclanthology.org" and re.match(r"/[\w.-]+/?$", path):
         return f"https://aclanthology.org/{path.strip('/')}.pdf"
-    if host.endswith("neurips.cc") and "-Abstract" in path and "/hash/" in path:
+    if on("neurips.cc") and "-Abstract" in path and "/hash/" in path:
         return f"https://{host}" + path.replace("/hash/", "/file/") \
             .replace("-Abstract", "-Paper").replace(".html", ".pdf")
     aid = qs.get("abstract_id") or qs.get("abstractid")
-    if host.endswith("ssrn.com") and aid:
+    if on("ssrn.com") and aid:
         return f"https://papers.ssrn.com/sol3/Delivery.cfm?abstractid={aid[0]}"
     return None
-
-
-def find_pdf_links(raw: str, page_url: str) -> list[str]:
-    """Candidate full-paper PDFs on a landing page, most trustworthy first.
-
-    `citation_pdf_url` is the publisher saying "this is the paper", from any host. A bare
-    link to a PDF counts only on the page's own host: a blog post linking someone else's
-    PDF is citing it, not hosting itself.
-    """
-    from urllib.parse import urljoin, urlsplit
-
-    out: list[str] = []
-    for tag in META_TAG_RE.finditer(raw):
-        attrs = {k.lower(): v for k, v in ATTR_RE.findall(tag.group(1))}
-        if (attrs.get("name") or "").lower() == "citation_pdf_url" and attrs.get("content"):
-            out.append(urljoin(page_url, html_mod.unescape(attrs["content"])))
-    host = urlsplit(page_url).netloc.lower()
-    for href in HREF_RE.findall(raw):
-        link = urljoin(page_url, html_mod.unescape(href))
-        parts = urlsplit(link)
-        if parts.netloc.lower() == host and PDF_PATH_RE.search(parts.path):
-            out.append(link)
-    return list(dict.fromkeys(u for u in out if u.startswith("http")))
 
 
 def same_paper(title: str, text: str) -> bool:
@@ -304,27 +255,14 @@ def attach_paper(url: str, page: Fetched, *, min_chars: int = 1500) -> Fetched:
     back with `paper_missing` set so the caller can go looking for a mirror.
     """
     rewritten = paper_pdf_url(url)
-    raw = _fetch_html(url)
-    title = parse_page_meta(raw).title if raw else ""
-    title = title or page.title
-    if WALL_TITLE_RE.search(title):
-        title = ""
-    page.paper_title = title
-    if rewritten:
-        candidates = [rewritten]
-    else:
-        candidates = find_pdf_links(raw, url)[:3] if raw else []
-    refused = []
-    for pdf_url in candidates:
-        paper = fetch(pdf_url, min_chars=min_chars)
-        if not paper.ok:
-            refused.append(f"{pdf_url}: {paper.error}")
-        elif pdf_url == rewritten or same_paper(title, paper.markdown):
-            return combine(page, paper, pdf_url)
-    # A PDF that loads but is some other document means there is no paper here; only a
-    # refusal means there probably is one, behind a wall.
-    if refused:
-        page.paper_missing = refused[0]
+    if not rewritten:
+        return page
+    page.paper_title = "" if WALL_TITLE_RE.search(page.title or "") else page.title
+    paper = fetch(rewritten, min_chars=min_chars)
+    if paper.ok:
+        return combine(page, paper, rewritten)
+    # A refusal means the paper is probably there, behind a wall.
+    page.paper_missing = f"{rewritten}: {paper.error}"
     return page
 
 

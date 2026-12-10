@@ -29,7 +29,7 @@ SITE = config.SITE
 # How far back the daily letter looks for sources it has not covered yet. A letter
 # normally covers the last day; this only matters after an outage, and keeps the first
 # letter after a long gap about recent material rather than a month of backlog.
-DAILY_LOOKBACK_DAYS = 3
+DAILY_LOOKBACK_DAYS = 4     # daily-log blocks are dated at midnight, so 4 covers 3 whole days
 SOURCE_CHARS = 60_000        # per source in the daily letter
 TOTAL_CHARS = 450_000        # whole daily prompt budget for source text
 ESSAY_SOURCE_CHARS = 90_000  # per source in the essay
@@ -335,14 +335,14 @@ def pick_vcard(conn: sqlite3.Connection, blocks: list[crashpad.Block] | None = N
 
 def pick_highlight(conn: sqlite3.Connection, rng: random.Random | None = None) -> dict | None:
     """One Readeck highlight, resurfaced: the same shuffle without repeats as vcards."""
+    # A card is a nicety: no shape of answer from Readeck may cost the letter.
     try:
-        rows = readeck.highlights()
-    except readeck.ReadeckError:
-        return None
-    cards = {f"hl:{h.get('id')}": {"text": h["text"].strip(), "date": (h.get("created") or "")[:10],
+        cards = {f"hl:{h['id']}": {"text": h["text"].strip(), "date": (h.get("created") or "")[:10],
                                    "title": (h.get("bookmark_title") or "").strip(),
                                    "url": h.get("bookmark_url") or ""}
-             for h in rows if h.get("id") and (h.get("text") or "").strip()}
+                 for h in readeck.highlights() if h.get("id") and h.get("text", "").strip()}
+    except Exception:
+        return None
     return _draw(conn, cards, rng)
 
 
@@ -789,6 +789,8 @@ def after_run(conn: sqlite3.Connection, run_id: int | None) -> dict:
         did = write_daily(conn, run_id)
         out["daily"] = did
         out["daily_email"] = deliver(conn, did)
+        out["daily_status"] = conn.execute(
+            "SELECT status FROM digests WHERE id = ?", (did,)).fetchone()["status"]
     if essay_due(conn):
         eid = write_essay(conn, run_id)
         out["essay"] = eid

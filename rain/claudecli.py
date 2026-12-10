@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 from dataclasses import dataclass
 from typing import Any
 
@@ -138,7 +139,8 @@ def lockdown_flags(allowed_tools: list[str] | None) -> list[str]:
     """
     tools = ",".join(allowed_tools or [])
     flags = ["--tools", tools, "--disallowedTools", "mcp__*", "--strict-mcp-config",
-             "--disable-slash-commands", "--no-session-persistence",
+             "--setting-sources", "", "--disable-slash-commands",
+             "--no-session-persistence",
              "--permission-mode", "dontAsk"]
     if tools:
         flags += ["--allowedTools", tools]
@@ -155,24 +157,33 @@ def reported_tools(allowed_tools: list[str] | None) -> tuple[set[str], set[str]]
            "--output-format", "stream-json", "--verbose"]
     config.WORK_DIR.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=str(config.WORK_DIR)) as workdir:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True, cwd=workdir,
+                                env=_child_env())
+        timer = threading.Timer(120, proc.kill)
+        timer.start()
         try:
-            proc = subprocess.run(cmd, input="Reply OK.", capture_output=True, text=True,
-                                  timeout=120, cwd=workdir)
-        except (subprocess.TimeoutExpired, FileNotFoundError) as exc:
-            raise LockdownError(f"could not ask claude for its tools: {exc}") from None
-    for line in (proc.stdout or "").splitlines():
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(event, dict) and event.get("type") == "system" \
-                and event.get("subtype") == "init":
-            servers = {str(s.get("name") if isinstance(s, dict) else s)
-                       for s in event.get("mcp_servers") or []}
-            return set(event.get("tools") or []), servers
-    raise LockdownError("claude printed no init event: "
-                        f"{(proc.stderr or proc.stdout or '').strip()[:300]}")
+            proc.stdin.write("Reply OK.")
+            proc.stdin.close()
+            for line in proc.stdout:
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(event, dict) and event.get("type") == "system" \
+                        and event.get("subtype") == "init":
+                    servers = {str(s.get("name") if isinstance(s, dict) else s)
+                               for s in event.get("mcp_servers") or []}
+                    return set(event.get("tools") or []), servers
+        finally:
+            # The init event is all that is wanted: stop before the model answers.
+            timer.cancel()
+            proc.kill()
+            proc.wait()
+    raise LockdownError("claude printed no init event")
 
+
+TOOL_SETS = ([], ["WebSearch"], ["WebSearch", "WebFetch"])    # every set rain asks for
 
 _lockdown: str | None = None     # None = not checked yet, "" = verified, else the problem
 
@@ -185,18 +196,26 @@ def verify_lockdown() -> None:
     """
     global _lockdown
     if _lockdown is None:
-        _lockdown = ""
+        # Anything going wrong while checking counts as not locked down.
         try:
-            for wanted in ([], ["WebSearch", "WebFetch"]):
+            for wanted in TOOL_SETS:
                 tools, servers = reported_tools(wanted)
                 if tools != set(wanted) or servers:
                     raise LockdownError(
                         f"claude would start with tools {sorted(tools)} and MCP servers "
                         f"{sorted(servers)}, expected exactly {sorted(wanted)} and none")
-        except LockdownError as exc:
-            _lockdown = str(exc)
+            _lockdown = ""
+        except Exception as exc:
+            _lockdown = f"{type(exc).__name__}: {exc}" if not isinstance(exc, LockdownError) \
+                else str(exc)
     if _lockdown:
         raise LockdownError(_lockdown)
+
+
+def _child_env() -> dict[str, str]:
+    """rain's environment without rain's own secrets, which claude has no use for."""
+    return {k: v for k, v in os.environ.items()
+            if k not in ("READECK_TOKEN", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")}
 
 
 def run_json(prompt: str, **kwargs: Any) -> ClaudeResult:
@@ -243,6 +262,8 @@ def run(
     """
     try:
         verify_lockdown()
+        if list(allowed_tools or []) not in list(TOOL_SETS):
+            raise LockdownError(f"tool set {allowed_tools} was never checked")
     except LockdownError as exc:
         return ClaudeResult(ok=False, error=f"not run: {exc}")
     cmd = [config.CLAUDE_BIN, "-p", "--model", model, *lockdown_flags(allowed_tools)]
@@ -254,7 +275,7 @@ def run(
     else:
         cmd += ["--output-format", "json"]
 
-    env = dict(os.environ)
+    env = _child_env()
 
     config.WORK_DIR.mkdir(parents=True, exist_ok=True)
     # Run in an empty scratch dir so no project CLAUDE.md or files leak into context.

@@ -9,6 +9,7 @@ from __future__ import annotations
 import html
 import json
 import re
+import time
 import urllib.error
 import urllib.request
 
@@ -26,11 +27,18 @@ CODE_RE = re.compile(r"`([^`\n]+)`")
 def _inline(text: str) -> str:
     """Escape first, then turn the few markdown marks Telegram can show into tags."""
     out = html.escape(text, quote=False)
+    # Links are set aside while emphasis is marked, so a * in a URL stays a *.
+    links: list[str] = []
+
+    def keep(m: re.Match) -> str:
+        links.append(f'<a href="{m.group(2).replace(chr(34), "%22")}">')
+        return f"\x00{len(links) - 1}\x00{m.group(1)}</a>"
+
+    out = LINK_RE.sub(keep, out)
     out = CODE_RE.sub(r"<code>\1</code>", out)
-    out = LINK_RE.sub(lambda m: f'<a href="{m.group(2).replace(chr(34), "%22")}">{m.group(1)}</a>',
-                      out)
     out = BOLD_RE.sub(r"<b>\1</b>", out)
-    return ITALIC_RE.sub(r"<i>\1</i>", out)
+    out = ITALIC_RE.sub(r"<i>\1</i>", out)
+    return re.sub(r"\x00(\d+)\x00", lambda m: links[int(m.group(1))], out)
 
 
 def _block(block: str) -> str:
@@ -81,7 +89,7 @@ def messages(markdown: str) -> list[str]:
     return out
 
 
-def _post(token: str, payload: dict, timeout: int) -> tuple[bool, str]:
+def _post(token: str, payload: dict, timeout: int, retry: bool = True) -> tuple[bool, str]:
     req = urllib.request.Request(
         API.format(token=token), data=json.dumps(payload).encode("utf-8"), method="POST",
         headers={"Content-Type": "application/json"})
@@ -94,6 +102,10 @@ def _post(token: str, payload: dict, timeout: int) -> tuple[bool, str]:
             detail = json.loads(exc.read().decode("utf-8", "replace")).get("description", "")
         except (json.JSONDecodeError, AttributeError):
             detail = ""
+        if exc.code == 429 and retry:
+            # Telegram says how long to wait; a letter and its reports can come in a burst.
+            time.sleep(min(int(exc.headers.get("Retry-After") or 5), 60))
+            return _post(token, payload, timeout, retry=False)
         return False, f"HTTP {exc.code}: {detail[:300]}"
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         # The request URL holds the bot token, so only the kind of error is reported.
@@ -111,7 +123,8 @@ def send(markdown: str, *, timeout: int = 30) -> tuple[bool, str]:
         ok, last = _post(token, {**base, "text": text, "parse_mode": "HTML"}, timeout)
         if not ok and last.startswith("HTTP 400"):
             # Telegram refused the markup: the words matter more than the formatting.
-            plain = html.unescape(re.sub(r"<[^>]+>", "", text))
+            plain = re.sub(r'<a href="([^"]*)">(.*?)</a>', r"\2 (\1)", text, flags=re.S)
+            plain = html.unescape(re.sub(r"<[^>]+>", "", plain))
             ok, last = _post(token, {**base, "text": plain}, timeout)
         if not ok:
             return False, last

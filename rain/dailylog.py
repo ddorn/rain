@@ -8,17 +8,26 @@ in the log are not ingested; they go through Readeck.
 from __future__ import annotations
 
 import re
+from datetime import date
 from pathlib import Path
 
 from . import config, crashpad
 
 # "## 2026-12-10 Thursday", and the variants the file has: no "## ", a comma.
-DAY_RE = re.compile(r"^(?:#{1,3} )?(\d{4}-\d{2}-\d{2}),?\s+\w+\s*$")
+DAY_RE = re.compile(r"^(?:#{1,3} )?(\d{4}-\d{2}-\d{2})(?:,?\s+\w+)?\s*$")
 # A tag stands alone as a word: not "#rainbow", not the fragment of a URL.
 TAG_RE = re.compile(r"(?<!\S)#(?:rain|vcard)(?![\w/-])", re.IGNORECASE)
 BULLET_RE = re.compile(r"^(\s*)[-*+] ")
 HEADING_RE = re.compile(r"^\s*#{1,6}\s")
 FENCE_RE = re.compile(r"^\s*(```|~~~)")
+
+
+def _is_date(raw: str) -> bool:
+    try:
+        date.fromisoformat(raw)
+    except ValueError:
+        return False
+    return True
 
 
 def _indent(line: str) -> int:
@@ -51,21 +60,21 @@ def parse(text: str) -> list[crashpad.Block]:
         if FENCE_RE.match(line):
             fenced = not fenced
         m = None if fenced else DAY_RE.match(line)
-        if m:
+        if m and _is_date(m.group(1)):
             days.append((m.group(1), []))
         elif days:
             # Lines inside a code fence are kept for context but can never carry a tag.
             days[-1][1].append("" if fenced or FENCE_RE.match(line) else line)
 
     blocks: list[crashpad.Block] = []
-    for date, lines in days:
+    for day, lines in days:
         done = -1
         for i, line in enumerate(lines):
             if i < done or not TAG_RE.search(line):
                 continue
             start, done = _block(lines, i)
             body = "\n".join(lines[start:done]).strip()
-            block = crashpad.Block(date=date, time="00:00", text=body,
+            block = crashpad.Block(date=day, time="00:00", text=body,
                                    is_rain=bool(crashpad.RAIN_TAG_RE.search(body)))
             # The log has no time of day, so two requests on one day would share a
             # key. The wording tells them apart.

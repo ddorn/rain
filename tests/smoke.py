@@ -461,7 +461,7 @@ def test_page_meta() -> None:
 
 def test_paper_links() -> None:
     print("full paper behind an abstract page")
-    from rain.fetch import (Fetched, attach_paper, combine, find_pdf_links, is_pdf_url,
+    from rain.fetch import (Fetched, attach_paper, combine, is_pdf_url,
                             paper_pdf_url, same_paper)
     import rain.fetch as fetch_mod
 
@@ -479,14 +479,8 @@ def test_paper_links() -> None:
           and is_pdf_url("https://arxiv.org/pdf/1706.03762")
           and not is_pdf_url("https://x.org/pdf-tips"))
 
-    page = ('<meta name="citation_pdf_url" content="https://cdn.org/p.pdf">'
-            '<a href="/wp-content/uploads/paper.pdf" class="x"></a>'
-            '<a href="https://other.org/cited.pdf">cited</a>'
-            '<a href="/wp-content/uploads/paper.pdf">again</a>')
-    links = find_pdf_links(page, "https://law-ai.org/a-thousand/")
-    check("citation_pdf_url first, own-host links, no foreign links, no dupes",
-          links == ["https://cdn.org/p.pdf", "https://law-ai.org/wp-content/uploads/paper.pdf"],
-          str(links))
+    check("a lookalike host gets no rewrite",
+          paper_pdf_url("https://evilarxiv.org/abs/1706.03762") is None)
 
     text = "A Thousand AI Constitutions\nSimon Goldstein & Peter N. Salib\n..."
     check("same paper by title", same_paper("A Thousand AI Constitutions", text))
@@ -503,28 +497,31 @@ def test_paper_links() -> None:
     check("unreadable page: paper alone", alone.ok and alone.markdown == "body"
           and alone.title == "P")
 
-    # attach_paper with the network stubbed: a refused PDF flags a missing paper, a PDF
-    # that loads but is another document does not.
-    real_html, real_fetch = fetch_mod._fetch_html, fetch_mod.fetch
+    # attach_paper with the network stubbed. Only a known abstract page is followed, to
+    # one fixed PDF URL: nothing is fetched from a host the saved link chose.
+    real_fetch = fetch_mod.fetch
+    asked: list[str] = []
     try:
-        fetch_mod._fetch_html = lambda url, **kw: (
-            '<meta property="og:title" content="A Thousand AI Constitutions">'
-            '<a href="/p.pdf"></a>')
-        fetch_mod.fetch = lambda url, **kw: Fetched(ok=False, error="HTTP 403")
+        def refuse(url, **kw):
+            asked.append(url)
+            return Fetched(ok=False, error="HTTP 403")
+        fetch_mod.fetch = refuse
         got = attach_paper("https://law-ai.org/a/", Fetched(ok=True, markdown="abs", title="t"))
+        check("an ordinary page is left alone, nothing fetched",
+              not asked and not got.paper_missing and got.markdown == "abs")
+        got = attach_paper("https://arxiv.org/abs/1706.03762",
+                           Fetched(ok=True, markdown="abs", title="Attention"))
         check("refused pdf → paper_missing",
-              got.paper_missing.startswith("https://law-ai.org/p.pdf")
-              and got.paper_title == "A Thousand AI Constitutions", got.paper_missing)
-        fetch_mod.fetch = lambda url, **kw: Fetched(ok=True, markdown="Annual report 2025")
-        got = attach_paper("https://law-ai.org/a/", Fetched(ok=True, markdown="abs", title="t"))
-        check("unrelated pdf → page unchanged",
-              not got.paper_missing and not got.paper_url and got.markdown == "abs")
+              asked == ["https://arxiv.org/pdf/1706.03762"]
+              and got.paper_missing.startswith("https://arxiv.org/pdf/1706.03762")
+              and got.paper_title == "Attention", got.paper_missing)
         fetch_mod.fetch = lambda url, **kw: Fetched(ok=True, markdown=text)
-        got = attach_paper("https://law-ai.org/a/", Fetched(ok=True, markdown="abs", title="t"))
-        check("matching pdf appended", got.paper_url == "https://law-ai.org/p.pdf"
+        got = attach_paper("https://arxiv.org/abs/1706.03762",
+                           Fetched(ok=True, markdown="abs", title="t"))
+        check("the paper is appended", got.paper_url == "https://arxiv.org/pdf/1706.03762"
               and got.markdown.endswith(text))
     finally:
-        fetch_mod._fetch_html, fetch_mod.fetch = real_html, real_fetch
+        fetch_mod.fetch = real_fetch
 
 
 def test_ranking_curve() -> None:
@@ -1250,6 +1247,9 @@ def test_telegram() -> None:
                      "</blockquote>\n\nA <b>bold</b> and <i>italic</i> "
                      '<a href="https://e.com/a?b=1&amp;c=2">link</a> with <code>code</code>.'
                      "\n\n• one\n• two"), out[0])
+    star = telegram.messages("[a *b*](https://e.com/*x*) and *c*")[0]
+    check("emphasis marks inside a URL are left alone",
+          star == '<a href="https://e.com/*x*">a <i>b</i></a> and <i>c</i>', star)
     check("a quote in a link cannot leave the attribute",
           'href="https://e.com/%22onclick"' in telegram.messages('[x](https://e.com/"onclick)')[0]
           and "<a" not in telegram.messages('[x](javascript:alert(1))')[0])
@@ -1307,10 +1307,54 @@ def test_lockdown() -> None:
         res = claudecli.run("x")
         check("and no call is made", not res.ok and "Read" in (res.error or ""), str(res.error))
         claudecli._lockdown = None
+
+        def broken(wanted):
+            raise PermissionError("no")
+        claudecli.reported_tools = broken
+        check("a check that cannot run is a failure", _raises(claudecli.verify_lockdown))
+        check("and stays one", _raises(claudecli.verify_lockdown))
+        claudecli._lockdown = ""
+        res = claudecli.run("x", allowed_tools=["Bash"])
+        check("a tool set that was never checked is refused",
+              not res.ok and "never checked" in (res.error or ""), str(res.error))
+        claudecli._lockdown = None
         claudecli.reported_tools = lambda wanted: (set(wanted or []), {"some-server"})
         check("an MCP server stops everything", _raises(claudecli.verify_lockdown))
     finally:
         claudecli.reported_tools, claudecli._lockdown = real, state
+
+
+def test_review_fixes() -> None:
+    print("fixes from the code review")
+    from rain import dailylog, pipeline, readeck
+
+    # A server that caps the page size below what was asked must not truncate the list.
+    rows = [{"id": i} for i in range(230)]
+    real = readeck._get
+    try:
+        readeck._get = lambda path: rows[int(path.split("offset=")[1]):][:50]
+        check("a smaller page than asked for is not the end", len(readeck._all("/x")) == 230)
+    finally:
+        readeck._get = real
+    check("bookmarks without usable dates are an error, not a quiet day",
+          _raises(lambda: readeck.blocks([{"id": 1, "url": "https://e.com", "made": "x"}])))
+
+    conn = db.connect(os.path.join(tempfile.mkdtemp(), "fix.db"))
+    db.init(conn)
+    one = "## 2026-12-10 Thursday\n- #rain compare Postgres vs MySQL for small teams\n"
+    two = one + "- #rain compare Postgres vs SQLite for small teams\n"
+    pipeline.ingest_crashpad(conn, dailylog.parse(one), None)
+    check("two similar requests that both stand are two requests",
+          pipeline.ingest_crashpad(conn, dailylog.parse(two), None)["new_block_sources"] == 1)
+    typo = "## 2026-12-10 Thursday\n- #rain compare Postgres vs MySQL for small teams!\n"
+    check("a reworded request whose old wording is gone is an edit",
+          pipeline.ingest_crashpad(conn, dailylog.parse(typo), None)["new_block_sources"] == 0)
+    conn.close()
+
+    check("a heading without a weekday is a day",
+          [b.date for b in dailylog.parse("## 2026-12-09\n- #rain x\n")] == ["2026-12-09"])
+    check("an impossible date is not a day",
+          dailylog.parse("## 2026-02-30 Monday\n- #rain x\n") == [])
 
 
 def test_delivery() -> None:
@@ -1359,7 +1403,7 @@ def main() -> int:
                test_paper_links,
                test_score_formula, test_score_in_sql, test_ranking_curve,
                test_daily_letter, test_vcard, test_safeguard_guard, test_new_sources,
-               test_forum, test_dailylog, test_readeck, test_telegram, test_lockdown,
+               test_forum, test_dailylog, test_readeck, test_telegram, test_lockdown, test_review_fixes,
                test_delivery):
         fn()
     print()

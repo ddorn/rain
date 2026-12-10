@@ -71,8 +71,11 @@ def cmd_run(args) -> int:
     ok = result["status"] == "ok"
     if args.kind == "daily" and not args.no_letters:
         # The run counts as done only once Telegram has accepted the letter.
-        sent = (result.get("letters") or {}).get("daily_email")
-        ok = ok and bool(sent and sent[0])
+        letters = result.get("letters") or {}
+        if "error" in letters:
+            ok = False
+        elif "daily" in letters:
+            ok = ok and letters["daily_email"][0] and letters["daily_status"] != "failed"
         _ping(ok)
     return 0 if ok else 1
 

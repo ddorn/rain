@@ -45,6 +45,7 @@ def ingest_crashpad(conn: sqlite3.Connection, blocks: list[crashpad.Block],
     """Upsert sources and mentions from parsed blocks. Idempotent."""
     stats = {"blocks_scanned": 0, "new_url_sources": 0, "new_block_sources": 0,
              "new_mentions": 0}
+    present = {b.key for b in blocks}
     for block in blocks:
         if since and block.date < since:
             continue
@@ -63,7 +64,8 @@ def ingest_crashpad(conn: sqlite3.Connection, blocks: list[crashpad.Block],
             if not body:
                 continue
             key = block.key
-            if _is_edit(conn, key, block.date, body):
+            if _is_edit(conn, block, body, present):
+                stats["edited_blocks"] = stats.get("edited_blocks", 0) + 1
                 continue
             created = _upsert_source(
                 conn, kind="block", key=key, url=None, block_text=body,
@@ -75,18 +77,22 @@ def ingest_crashpad(conn: sqlite3.Connection, blocks: list[crashpad.Block],
     return stats
 
 
-def _is_edit(conn: sqlite3.Connection, key: str, date: str, body: str) -> bool:
-    """A #rain block that is only a reworded copy of one already taken that day.
+def _is_edit(conn: sqlite3.Connection, block: crashpad.Block, body: str,
+             present: set[str]) -> bool:
+    """A #rain block that replaces one already taken that day.
 
     Daily-log blocks are keyed by their wording, so fixing a typo in a request would
-    otherwise read as a new request and buy a second research run.
+    otherwise read as a new request and buy a second research run. It is an edit only
+    when the earlier wording has gone from the log: two similar requests that both
+    stand are two requests.
     """
     for row in conn.execute(
             "SELECT key, block_text FROM sources WHERE kind = 'block' AND first_seen LIKE ?",
-            (f"{date}%",)):
-        if row["key"] == key:
+            (f"{block.date}%",)):
+        if row["key"] == block.key:
             return False
-        if difflib.SequenceMatcher(None, row["block_text"] or "", body).ratio() >= 0.8:
+        if row["key"] not in present and difflib.SequenceMatcher(
+                None, row["block_text"] or "", body).ratio() >= 0.8:
             return True
     return False
 
@@ -155,6 +161,7 @@ def unseen_candidates(conn: sqlite3.Connection,
     """
     known = {r["key"] for r in conn.execute("SELECT key FROM sources")}
     cands: dict[str, dict] = {}
+    present = {b.key for b in blocks}
 
     def note(kind: str, key: str, at: str, **fields) -> None:
         if key in known:
@@ -170,7 +177,7 @@ def unseen_candidates(conn: sqlite3.Connection,
             note("url", url, block.at, url=url, block_text=None, text_hash=None)
         if block.is_rain:
             body = crashpad.rain_block_prompt_text(block)
-            if body and not _is_edit(conn, block.key, block.date, body):
+            if body and not _is_edit(conn, block, body, present):
                 note("block", block.key, block.at, url=None,
                      block_text=body, text_hash=block.text_hash)
 
@@ -428,7 +435,7 @@ def find_paper_mirror(conn: sqlite3.Connection, source: sqlite3.Row, run_id: int
         reason=page.paper_missing,
         page=page.markdown[:4000] if page.ok else "(unreadable)",
     )
-    res = claudecli.run_json(prompt, model="sonnet", allowed_tools=["WebSearch", "WebFetch"],
+    res = claudecli.run_json(prompt, model="sonnet", allowed_tools=["WebSearch"],
                              timeout=MIRROR_TIMEOUT)
     _record_call(conn, run_id, source["id"], "url", res)
     _abort_on_auth(res)

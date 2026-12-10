@@ -328,8 +328,6 @@ author's or institution's site, Semantic Scholar or ResearchGate PDFs. A differe
 (preprint vs published) is fine; a different paper by the same authors, a talk, or a blog
 post about the paper is NOT. If the landing page is not a paper at all, say so.
 
-You may use WebFetch to confirm a candidate shows the same title and authors.
-
 Return ONLY a JSON object, no prose or fences:
 {"url": "<direct PDF or abstract-page URL of the copy, or null>",
  "title": "<the paper's exact title>",

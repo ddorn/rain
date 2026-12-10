@@ -58,9 +58,9 @@ def _all(path: str) -> list[dict]:
         # An endpoint that ignores `offset` would repeat its first page forever.
         if page and out and page[0].get("id") == out[0].get("id"):
             return out
-        out += page
-        if len(page) < PAGE:
+        if not page:
             return out
+        out += page
 
 
 def bookmarks() -> list[dict]:
@@ -95,6 +95,9 @@ def blocks(items: list[dict]) -> list[crashpad.Block]:
         if url and when:
             out.append(crashpad.Block(date=when.strftime("%Y-%m-%d"),
                                       time=when.strftime("%H:%M"), text="", urls=[url]))
+    if items and not out:
+        # Not one usable row: the API changed shape, which must not look like a quiet day.
+        raise ReadeckError("no bookmark has both a url and a created date")
     return sorted(out, key=lambda b: b.at, reverse=True)
 
 
@@ -105,6 +108,7 @@ def remember(conn: sqlite3.Connection, items: list[dict]) -> None:
         if not url or not item.get("id"):
             continue
         authors = item.get("authors") or []
+        authors = [authors] if isinstance(authors, str) else authors
         conn.execute(
             "INSERT INTO readeck_items(url, bookmark_id, title, authors, site, is_feed,"
             " has_article, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
@@ -115,7 +119,7 @@ def remember(conn: sqlite3.Connection, items: list[dict]) -> None:
             (url, str(item["id"]), (item.get("title") or "")[:300],
              "; ".join(a for a in authors if isinstance(a, str))[:300], _site(item)[:120],
              int(FEED_LABEL in (item.get("labels") or [])),
-             int(bool(item.get("has_article"))), db.now()))
+             int(bool(item.get("has_article", True))), db.now()))
     mark_feed_origins(conn)
 
 
