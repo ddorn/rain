@@ -229,7 +229,7 @@ post actually holds, not how long the post is:
 
 - A long roundup, such as a weekly news digest, earns the most room: the three items in
   it most worth the reader's attention, as a short bullet list with the specifics (who,
-  what, the number, the argument), up to 150 words.
+  what, the number, the argument), up to 200 words.
 - An ordinary post with a real argument or finding: two or three sentences, 40-70 words,
   on what it argues and its single most interesting specific idea, claim or example.
 - A product or release announcement: what it is and the one or two facts that matter, in
