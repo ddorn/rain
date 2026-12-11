@@ -242,9 +242,12 @@ def init(conn: sqlite3.Connection) -> None:
     _migrate_prompt_copies(conn)
     for k, v in DEFAULT_SETTINGS.items():
         conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (k, v))
-    # The first deploy stored the old default of 5; only that value is moved.
-    conn.execute("UPDATE settings SET value = '8' WHERE key = 'pipeline.topup_target' "
-                 "AND value = '5'")
+    # The first deploy stored the old default of 5. Moved once, so a 5 set on purpose
+    # afterwards stays.
+    if conn.execute("SELECT 1 FROM settings WHERE key = 'migrated.topup_8'").fetchone() is None:
+        conn.execute("UPDATE settings SET value = '8' WHERE key = 'pipeline.topup_target' "
+                     "AND value = '5'")
+        conn.execute("INSERT INTO settings(key, value) VALUES ('migrated.topup_8', '1')")
     conn.commit()
 
 
