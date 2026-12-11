@@ -136,7 +136,7 @@ def guarded_run(conn: sqlite3.Connection, run_id: int | None, kind: str, items: 
     return Guarded(call(kept, model), kept, dropped, "", cost)
 
 
-def _dropped_markdown(rows: list[sqlite3.Row]) -> str:
+def _dropped_markdown(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> str:
     if not rows:
         return ""
     lines = ["## Left out",
@@ -144,7 +144,7 @@ def _dropped_markdown(rows: list[sqlite3.Row]) -> str:
              "in the commentary above."]
     for s in rows:
         label = s["title"] or s["url"] or (s["block_text"] or "")[:80]
-        lines.append(f"- [{label}]({s['url']})" if s["url"] else f"- {label}")
+        lines.append(f"- [{label}]({readeck.link(conn, s['url'])})" if s["url"] else f"- {label}")
     return "\n".join(lines)
 
 
@@ -429,7 +429,7 @@ def daily_candidates(conn: sqlite3.Connection, lookback_days: int = DAILY_LOOKBA
     return [r for r in rows if r["id"] not in covered]
 
 
-def _unresolved_markdown(rows: list[sqlite3.Row]) -> str:
+def _unresolved_markdown(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> str:
     if not rows:
         return ""
     lines = ["## Links that didn't resolve",
@@ -443,7 +443,7 @@ def _unresolved_markdown(rows: list[sqlite3.Row]) -> str:
             why = f"retrying ({s['attempts']}/{pipeline.MAX_ATTEMPTS}): {s['error'] or ''}"
         else:
             why = f"gave up after {s['attempts']} attempts: {s['error'] or ''}"
-        link = f"[{label}]({s['url']})" if s["url"] else label
+        link = f"[{label}]({readeck.link(conn, s['url'])})" if s["url"] else label
         lines.append(f"- {link} — {why.strip()[:200]}")
     return "\n".join(lines)
 
@@ -564,7 +564,7 @@ def write_daily(conn: sqlite3.Connection, run_id: int | None = None,
     # a highlight from the archive does.
     vcard = pick_vcard(conn) or pick_highlight(conn)
 
-    status_md = "\n\n".join(x for x in (_unresolved_markdown(unresolved),
+    status_md = "\n\n".join(x for x in (_unresolved_markdown(conn, unresolved),
                                         status_markdown(st)) if x)
     period_start = min((r["last_seen"] for r in rows), default=None)
     period_end = max((r["last_seen"] for r in rows), default=None)
@@ -624,7 +624,7 @@ def write_daily(conn: sqlite3.Connection, run_id: int | None = None,
     if g.note:
         body += f"\n\n{g.note}"
     # A dropped source counts as covered: it would only be refused again tomorrow.
-    status_md = "\n\n".join(x for x in (_dropped_markdown(g.dropped), status_md) if x)
+    status_md = "\n\n".join(x for x in (_dropped_markdown(conn, g.dropped), status_md) if x)
     return _store(conn, status="ok",
                   title=title_for((data.get("title") or "Today").strip()[:200]),
                   body=compose(body), cost_usd=cost, **{**base, "status_md": status_md})
