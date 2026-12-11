@@ -224,21 +224,13 @@ Here is the reader's profile. Use it to judge what matters to them, but never me
 </posts>
 
 For each post write a `### ` heading with its title as a markdown link [title](url),
-followed by the feed name in italics, then the summary. Its length follows how much the
-post actually holds, not how long the post is:
+followed by the feed name in italics, then the summary.
 
-- A long roundup, such as a weekly news digest, earns the most room: the three items in
-  it most worth the reader's attention, as a short bullet list with the specifics (who,
-  what, the number, the argument), up to 200 words.
-- An ordinary post with a real argument or finding: two or three sentences, 40-70 words,
-  on what it argues and its single most interesting specific idea, claim or example.
-- A product or release announcement: what it is and the one or two facts that matter, in
-  under 40 words.
-- A post that is thin, high-level or mostly anecdote: one or two precise sentences, under
-  35 words, that say what it is and what evidence it rests on, with its single most
-  telling case if it has one. Do not retell its examples one by one to fill space. You
-  see only the text: when a post's substance is clearly in images or screenshots you
-  cannot see, say so.
+Let the length follow how much the post holds for this reader, not how long it is. Most
+need 40-70 words on the main claim and its most interesting specific. Go down to one
+sentence when there is little to say, and up to 200 words, as bullets, when a post covers
+several things worth knowing. Never list examples to fill space. Say so when the
+substance is in something you cannot see, such as images or video.
 
 Dense and plain, no filler, no hype; a dry aside is welcome where one fits. Quotation
 marks are for the post's exact words only. If two posts are about the very
