@@ -199,7 +199,8 @@ def _source_doc(conn: sqlite3.Connection, s: sqlite3.Row, limit: int) -> str:
         return (f'<resource kind="#rain note" saved="{s["last_seen"]}">\n'
                 f"Question: {s['block_text']}\n\nAnswer:\n{answer[:limit]}\n"
                 "</resource>")
-    return (f'<resource url="{s["url"]}" saved="{s["last_seen"]}">\n'
+    read = ' already_read="yes"' if s["key"] in readeck.read_urls(conn) else ""
+    return (f'<resource url="{readeck.link(conn, s["url"])}" saved="{s["last_seen"]}"{read}>\n'
             f"Title: {s['title'] or s['url']}\nAuthor: {s['author'] or 'unknown'}\n\n"
             f"{_read_content(s, limit)}\n</resource>")
 
@@ -298,8 +299,8 @@ def status_markdown(st: dict) -> str:
         lines.append(f"- Newest Readeck item: {c.get('newest_block') or '?'} UTC")
     if st.get("login_expiry"):
         lines.append(f"- Claude token valid until {st['login_expiry']:%Y-%m-%d}")
-    lines.append(f"- Waiting to be processed: {st['backlog']} · unread droplets: "
-                 f"{st['unread']}")
+    if st["backlog"]:
+        lines.append(f"- Waiting to be processed: {st['backlog']}")
     return "\n".join(lines)
 
 
@@ -393,10 +394,13 @@ def vcard_html(d: sqlite3.Row | dict) -> str:
 
 # --- daily letter -------------------------------------------------------------
 
-def _covered_ids(conn: sqlite3.Connection) -> set[int]:
+def _covered_ids(conn: sqlite3.Connection, again: bool = False) -> set[int]:
+    """Sources a daily letter has already covered. `again` forgets the latest letter,
+    so it can be written a second time from the same material."""
     out: set[int] = set()
-    for r in conn.execute("SELECT source_ids FROM digests WHERE kind = 'daily' "
-                          "AND status IN ('ok', 'empty')"):
+    rows = conn.execute("SELECT source_ids FROM digests WHERE kind = 'daily' "
+                        "AND status IN ('ok', 'empty') ORDER BY id DESC").fetchall()
+    for r in rows[1:] if again else rows:
         try:
             out.update(int(i) for i in json.loads(r["source_ids"] or "[]"))
         except (json.JSONDecodeError, TypeError, ValueError):
@@ -404,11 +408,11 @@ def _covered_ids(conn: sqlite3.Connection) -> set[int]:
     return out
 
 
-def daily_candidates(conn: sqlite3.Connection,
-                     lookback_days: int = DAILY_LOOKBACK_DAYS) -> list[sqlite3.Row]:
+def daily_candidates(conn: sqlite3.Connection, lookback_days: int = DAILY_LOOKBACK_DAYS,
+                     again: bool = False) -> list[sqlite3.Row]:
     """Recently saved sources that no daily letter has covered yet, newest first."""
     since = (_utcnow() - timedelta(days=lookback_days)).strftime("%Y-%m-%d %H:%M")
-    covered = _covered_ids(conn)
+    covered = _covered_ids(conn, again)
     rows = conn.execute(
         "SELECT * FROM sources WHERE hidden_at IS NULL AND id IN "
         "(SELECT source_id FROM mentions WHERE crashpad_at >= ?) ORDER BY last_seen DESC",
@@ -501,7 +505,8 @@ def feeds_section(conn: sqlite3.Connection, rows: list[sqlite3.Row],
     """The 'From your feeds' section, and what it cost."""
     def render(subset: list[sqlite3.Row]) -> tuple[str, list[str]]:
         docs = "\n\n".join(
-            f'<post feed="{s["origin"]}" url="{s["url"]}" published="{s["last_seen"]}">\n'
+            f'<post feed="{s["origin"]}" url="{readeck.link(conn, s["url"])}" '
+            f'published="{s["last_seen"]}">\n'
             f"Title: {s['title'] or s['url']}\n\n{_read_content(s, FEED_POST_CHARS)}\n</post>"
             for s in subset)
         return prompts.render(
@@ -514,21 +519,23 @@ def feeds_section(conn: sqlite3.Connection, rows: list[sqlite3.Row],
     body = ((res.data or {}).get("body") or "").strip() if res.ok and isinstance(res.data, dict) else ""
     if body and g.dropped:
         body += "\n\nLeft out (refused by Claude's safeguards): " + ", ".join(
-            f"[{s['title'] or s['url']}]({s['url']})" for s in g.dropped)
+            f"[{s['title'] or s['url']}]({readeck.link(conn, s['url'])})" for s in g.dropped)
     elif body and g.note:
         body += f"\n\n{g.note}"
     if not body:
         # The posts are still worth listing when the summary fails.
-        body = "\n".join(f"- [{s['title'] or s['url']}]({s['url']}) — *{s['origin']}*"
+        body = "\n".join(f"- [{s['title'] or s['url']}]({readeck.link(conn, s['url'])}) — "
+                         f"*{s['origin']}*"
                          for s in rows)
         body += f"\n\n(Summaries unavailable: {(res.error or 'empty response')[:150]})"
     return "## From your feeds\n\n" + body, g.cost
 
 
-def write_daily(conn: sqlite3.Connection, run_id: int | None = None) -> int:
+def write_daily(conn: sqlite3.Connection, run_id: int | None = None,
+                again: bool = False) -> int:
     """Write today's letter. Returns the digest id (status ok, empty or failed)."""
     now = _utcnow()
-    rows = daily_candidates(conn)
+    rows = daily_candidates(conn, again=again)
     ok = [r for r in rows if r["status"] == "ok"]
     unresolved = [r for r in rows if r["status"] != "ok"]
     # #rain answers get their own section with a link to the full report; the
@@ -536,7 +543,9 @@ def write_daily(conn: sqlite3.Connection, run_id: int | None = None) -> int:
     blocks = [r for r in ok if r["kind"] == "block"]
     # Posts from followed feeds get their own section; the commentary is about what
     # you chose to save.
-    followed = [r for r in ok if r["kind"] != "block" and r["origin"]]
+    # A feed post already read in Readeck needs no summary; it still counts as covered.
+    done = readeck.read_urls(conn)
+    followed = [r for r in ok if r["kind"] != "block" and r["origin"] and r["key"] not in done]
     reading = [r for r in ok if r["kind"] != "block" and not r["origin"]]
     # Only settled sources count as covered. One still being retried shows up again in
     # a later letter, either in the commentary or again as unresolved.
@@ -618,6 +627,10 @@ def write_daily(conn: sqlite3.Connection, run_id: int | None = None) -> int:
 def essay_due(conn: sqlite3.Connection) -> bool:
     every = db.get_float(conn, "letters.essay_every_days", 7)
     if every <= 0:
+        return False
+    # An essay is weekend reading: only on its day, however long since the last one.
+    weekday = db.get_int(conn, "letters.essay_weekday", 5)
+    if weekday >= 0 and _utcnow().weekday() != weekday:
         return False
     last = conn.execute("SELECT created_at FROM digests WHERE kind = 'essay' "
                         "AND status = 'ok' ORDER BY id DESC LIMIT 1").fetchone()

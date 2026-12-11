@@ -23,6 +23,8 @@ PROFILE_PATH = Path(os.environ.get("RAIN_PROFILE", ROOT / "profile.md"))
 # published beyond the host.
 READECK_URL = os.environ.get("RAIN_READECK_URL", "http://127.0.0.1:8070").rstrip("/")
 # The one vault file rain reads, for #rain and #vcard blocks. Unset = no log.
+# Where the reader opens a bookmark: letter links point here when it is set.
+READECK_LINK_URL = os.environ.get("RAIN_READECK_LINK_URL", "").rstrip("/")
 DAILY_LOG = Path(os.environ["RAIN_DAILY_LOG"]) if os.environ.get("RAIN_DAILY_LOG") else None
 
 CLAUDE_BIN = os.environ.get("RAIN_CLAUDE_BIN", "claude")

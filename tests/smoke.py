@@ -916,7 +916,15 @@ def test_daily_letter() -> None:
         row = conn.execute("SELECT * FROM digests WHERE id = ?", (second,)).fetchone()
         check("nothing new gives an empty letter", row["status"] == "empty", row["status"])
         check("still-retrying source shows again", "e3.com" in row["status_md"])
-        check("essay due with none written", digest.essay_due(conn))
+        today = digest._utcnow().weekday()
+        db.set_setting(conn, "letters.essay_weekday", str(today))
+        check("essay due with none written, on its day", digest.essay_due(conn))
+        db.set_setting(conn, "letters.essay_weekday", str((today + 1) % 7))
+        check("essay waits for its day", not digest.essay_due(conn))
+        check("the same sources can be written again",
+              {r["id"] for r in digest.daily_candidates(conn, again=True)}
+              >= {r["id"] for r in digest.daily_candidates(conn)}
+              and len(digest.daily_candidates(conn, again=True)) > 0)
     finally:
         claudecli.run_json, usage.read = real_run, real_usage
     conn.close()
@@ -1357,6 +1365,45 @@ def test_review_fixes() -> None:
           dailylog.parse("## 2026-02-30 Monday\n- #rain x\n") == [])
 
 
+def test_read_and_links() -> None:
+    print("readeck links and read marks")
+    from rain import config, digest, readeck
+
+    conn = db.connect(os.path.join(tempfile.mkdtemp(), "read.db"))
+    db.init(conn)
+    readeck.remember(conn, [
+        {"id": "aa", "url": "https://e.com/done", "created": "2026-12-10T08:00:00Z",
+         "read_progress": 100, "labels": ["feed"]},
+        {"id": "bb", "url": "https://e.com/filed", "created": "2026-12-10T08:00:00Z",
+         "read_progress": 0, "is_archived": True},
+        {"id": "cc", "url": "https://e.com/half", "created": "2026-12-10T08:00:00Z",
+         "read_progress": 53},
+    ])
+    check("finished or archived counts as read, half-read does not",
+          readeck.read_urls(conn) == {"https://e.com/done", "https://e.com/filed"},
+          str(readeck.read_urls(conn)))
+    real = config.READECK_LINK_URL
+    try:
+        config.READECK_LINK_URL = ""
+        check("no reader address: the page itself",
+              readeck.link(conn, "https://e.com/half") == "https://e.com/half")
+        config.READECK_LINK_URL = "https://readeck.example"
+        check("links open the Readeck copy",
+              readeck.link(conn, "https://e.com/half") == "https://readeck.example/bookmarks/cc")
+        check("a page Readeck does not hold keeps its own link",
+              readeck.link(conn, "https://x.com/a/status/1") == "https://x.com/a/status/1")
+        now = db.now()
+        conn.execute("INSERT INTO sources(id, kind, key, url, title, status, first_seen, last_seen,"
+                     " created_at, updated_at) VALUES (1, 'url', 'https://e.com/filed',"
+                     " 'https://e.com/filed', 'Filed', 'ok', ?, ?, ?, ?)", (now, now, now, now))
+        doc = digest._source_doc(conn, conn.execute("SELECT * FROM sources").fetchone(), 100)
+        check("the prompt is told what was already read, with the reader's link",
+              'already_read="yes"' in doc and "readeck.example/bookmarks/bb" in doc, doc[:200])
+    finally:
+        config.READECK_LINK_URL = real
+    conn.close()
+
+
 def test_delivery() -> None:
     print("letter delivery")
     from rain import digest, telegram
@@ -1403,7 +1450,7 @@ def main() -> int:
                test_paper_links,
                test_score_formula, test_score_in_sql, test_ranking_curve,
                test_daily_letter, test_vcard, test_safeguard_guard, test_new_sources,
-               test_forum, test_dailylog, test_readeck, test_telegram, test_lockdown, test_review_fixes,
+               test_forum, test_dailylog, test_readeck, test_telegram, test_lockdown, test_review_fixes, test_read_and_links,
                test_delivery):
         fn()
     print()

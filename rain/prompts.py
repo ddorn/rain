@@ -164,7 +164,9 @@ the profile itself:
 </profile>
 
 There are {{n_sources}} resources. Each one comes with its URL, title, author and full
-text (long ones are truncated). Tweets come as their thread (up to two tweets above the
+text (long ones are truncated). One marked already_read="yes" is something the reader has
+finished: do not pitch it or summarise it; in a sentence or two, bring back the part most
+worth remembering, or say what it has to do with something else here. Tweets come as their thread (up to two tweets above the
 saved one), any quoted tweet, and the articles they link to; their attached images are
 included after this prompt, labelled [image N] in the order the text cites them - look at
 them, they often carry the actual content.
@@ -187,9 +189,15 @@ A commentary, not a list of summaries. Make the sources talk to each other.
 - Refer to a tweet by its author and link it like any other resource.
 - Every resource must be linked at least once, as a markdown link [title](url), at the
   point where you discuss it.
-- Be concrete and specific: names, numbers, claims, examples. No filler, no "in
-  today's issue", no sign-off, no hype. Write like a sharp friend who read everything.
-- Length follows the material: roughly 150-300 words per section.
+- Quotation marks and `> ` are for the resource's exact words only. Your own phrasing
+  never goes in quotation marks.
+- Voice: an analyst writing to a friend. Dense, precise, plain; every sentence carries a
+  claim, a number, a name or an example. No filler, no "in today's issue", no sign-off,
+  no hype. And some play: once or twice in the letter, where the material invites it, a
+  wry aside, an unexpected connection, or a question put to the reader. Never forced, and
+  never as a closing flourish.
+- Keep it short: 50-90 words per resource, and the whole letter under 500 words. One
+  resource may get up to 150 words if it clearly deserves it. Cut before you pad.
 
 FORMAT
 
@@ -216,10 +224,11 @@ Here is the reader's profile. Use it to judge what matters to them, but never me
 </posts>
 
 For each post write a `### ` heading with its title as a markdown link [title](url),
-followed by the feed name in italics, then one tight paragraph (60-150 words): what it
-actually argues or reports, the most interesting specific idea, claim or example in it,
-and - where it is a long roundup like a weekly news digest - the two or three items in it
-most worth the reader's attention. No filler, no hype. If two posts are about the very
+followed by the feed name in italics, then two or three sentences (30-60 words): what it
+actually argues or reports and the single most interesting specific idea, claim or example
+in it. For a long roundup like a weekly news digest, name the two items in it most worth
+the reader's attention, in under 80 words. Dense and plain, no filler, no hype; a dry
+aside is welcome where one fits. Quotation marks are for the post's exact words only. If two posts are about the very
 same question, you may say so in one sentence, but keep one heading per post.
 
 Markdown only: `### ` headings, paragraphs, links. No tables, no images, no HTML.
@@ -289,7 +298,8 @@ TASK
 Write an essay in which these sources talk to each other. Open with the question and why
 it is interesting. Then work through it: how each source approaches it, what each one
 sees that the others miss, where they agree, where they genuinely disagree and what the
-disagreement hinges on. Quote them briefly and verbatim where a line carries the point.
+disagreement hinges on. Quote them briefly and verbatim where a line carries the point;
+quotation marks are for a source's exact words only, never for your own phrasing.
 End with what you understand after reading them together that none of them says alone,
 and what remains open.
 

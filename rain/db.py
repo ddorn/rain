@@ -158,6 +158,7 @@ CREATE TABLE IF NOT EXISTS readeck_items (
     site        TEXT,
     is_feed     INTEGER NOT NULL DEFAULT 0,    -- carries the label Miniflux pushes with
     has_article INTEGER NOT NULL DEFAULT 0,
+    is_read     INTEGER NOT NULL DEFAULT 0,    -- finished or archived in Readeck
     updated_at  TEXT NOT NULL
 );
 
@@ -184,10 +185,11 @@ DEFAULT_SETTINGS: dict[str, str] = {
     # 0 = never idle. Upstream holds back the archive top-up when nothing was read on the
     # website for this many days; this fork ships without the website, so nothing ever is.
     "pipeline.idle_days": "0",
-    "pipeline.topup_target": "5",
+    "pipeline.topup_target": "8",
     "pipeline.topup_recency_ratio": "10",
     "letters.daily_enabled": "1",
     "letters.essay_every_days": "7",
+    "letters.essay_weekday": "5",              # 0 = Monday; 5 = Saturday; -1 = any day
     "letters.essay_window_days": "180",
     "letters.essay_n_sources": "5",
     "letters.model": "claude-opus-5-5",
@@ -240,6 +242,9 @@ def init(conn: sqlite3.Connection) -> None:
     _migrate_prompt_copies(conn)
     for k, v in DEFAULT_SETTINGS.items():
         conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (k, v))
+    # The first deploy stored the old default of 5; only that value is moved.
+    conn.execute("UPDATE settings SET value = '8' WHERE key = 'pipeline.topup_target' "
+                 "AND value = '5'")
     conn.commit()
 
 
@@ -269,6 +274,7 @@ def _migrate_columns(conn: sqlite3.Connection) -> None:
                     "images": "TEXT",          # tweets: JSON list of local image paths
                     "origin": "TEXT"},         # NULL = saved by hand; else the feed's site
         "digests": {"vcard_json": "TEXT"},     # daily: the vcard or highlight atop it
+        "readeck_items": {"is_read": "INTEGER NOT NULL DEFAULT 0"},
     }
     for table, columns in wanted.items():
         have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}

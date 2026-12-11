@@ -99,6 +99,18 @@ def cmd_letter(args) -> int:
     return 0 if row["status"] != "failed" else 1
 
 
+def cmd_redo(args) -> int:
+    """Write the latest daily letter again from the same sources and send it: for
+    comparing a changed prompt with what it wrote before."""
+    conn = db.connect()
+    db.init(conn)
+    readeck.remember(conn, readeck.bookmarks())      # read marks may have moved since
+    did = digest.write_daily(conn, again=True)
+    ok, msg = digest.deliver(conn, did)
+    print(f"letter {did} telegram: {'sent' if ok else 'FAILED'} ({msg})")
+    return 0 if ok else 1
+
+
 def cmd_send(args) -> int:
     """(Re)send an existing letter to Telegram."""
     conn = db.connect()
@@ -236,6 +248,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--send", action="store_true",
                    help="send it to Telegram instead of printing it")
     p.set_defaults(func=cmd_letter)
+
+    sub.add_parser("redo", help="rewrite the latest daily letter from the same sources "
+                                "and send it").set_defaults(func=cmd_redo)
 
     p = sub.add_parser("send", help="send an existing letter to Telegram")
     p.add_argument("id", type=int)

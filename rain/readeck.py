@@ -101,6 +101,25 @@ def blocks(items: list[dict]) -> list[crashpad.Block]:
     return sorted(out, key=lambda b: b.at, reverse=True)
 
 
+def is_read(item: dict) -> bool:
+    """Finished in Readeck, or archived, which is how its reader files a thing as done."""
+    try:
+        return int(item.get("read_progress") or 0) >= 100 or bool(item.get("is_archived"))
+    except (TypeError, ValueError):
+        return bool(item.get("is_archived"))
+
+
+def link(conn: sqlite3.Connection, url: str | None) -> str:
+    """Where a letter should send the reader for `url`: their Readeck copy when there
+    is one, since that is where they read and highlight; else the page itself."""
+    item = lookup(conn, url) if url and config.READECK_LINK_URL else None
+    return f"{config.READECK_LINK_URL}/bookmarks/{item['bookmark_id']}" if item else (url or "")
+
+
+def read_urls(conn: sqlite3.Connection) -> set[str]:
+    return {r["url"] for r in conn.execute("SELECT url FROM readeck_items WHERE is_read = 1")}
+
+
 def remember(conn: sqlite3.Connection, items: list[dict]) -> None:
     """Keep what the pipeline needs to read a bookmark later: its id and its byline."""
     for item in items:
@@ -111,15 +130,16 @@ def remember(conn: sqlite3.Connection, items: list[dict]) -> None:
         authors = [authors] if isinstance(authors, str) else authors
         conn.execute(
             "INSERT INTO readeck_items(url, bookmark_id, title, authors, site, is_feed,"
-            " has_article, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+            " has_article, is_read, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(url) DO UPDATE SET bookmark_id = excluded.bookmark_id,"
             " title = excluded.title, authors = excluded.authors, site = excluded.site,"
             " is_feed = excluded.is_feed, has_article = excluded.has_article,"
+            " is_read = excluded.is_read,"
             " updated_at = excluded.updated_at",
             (url, str(item["id"]), (item.get("title") or "")[:300],
              "; ".join(a for a in authors if isinstance(a, str))[:300], _site(item)[:120],
              int(FEED_LABEL in (item.get("labels") or [])),
-             int(bool(item.get("has_article", True))), db.now()))
+             int(bool(item.get("has_article", True))), int(is_read(item)), db.now()))
     mark_feed_origins(conn)
 
 
