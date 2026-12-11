@@ -70,6 +70,11 @@ def read(retries: int = 3) -> Usage:
                 )
             except urllib.error.HTTPError as exc:
                 last = f"HTTP {exc.code}"
+                if exc.code == 429:
+                    # Asked to wait, often for most of an hour: asking again within
+                    # seconds cannot help and may lengthen the wait.
+                    wait = exc.headers.get("Retry-After")
+                    return Usage(ok=False, error=last + (f", retry after {wait}s" if wait else ""))
             except (urllib.error.URLError, TimeoutError, OSError,
                     json.JSONDecodeError) as exc:
                 last = f"{type(exc).__name__}: {exc}"

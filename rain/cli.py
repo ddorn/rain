@@ -43,7 +43,9 @@ def _ping(ok: bool) -> None:
     try:
         urllib.request.urlopen(config.HEALTHCHECK_URL + ("" if ok else "/fail"), timeout=15)
     except OSError as exc:
-        print(f"healthcheck ping failed: {type(exc).__name__}", file=sys.stderr)
+        # The URL holds the ping key, so only the kind of error and any status are shown.
+        print(f"healthcheck ping failed: {type(exc).__name__} {getattr(exc, 'code', '')}",
+              file=sys.stderr)
 
 
 def cmd_run(args) -> int:
