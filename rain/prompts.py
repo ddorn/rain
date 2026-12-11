@@ -235,8 +235,10 @@ post actually holds, not how long the post is:
 - A product or release announcement: what it is and the one or two facts that matter, in
   under 40 words.
 - A post that is thin, high-level or mostly anecdote: one or two precise sentences, under
-  35 words, that say what it is and what evidence it rests on. Do not retell its
-  examples one by one to fill space.
+  35 words, that say what it is and what evidence it rests on, with its single most
+  telling case if it has one. Do not retell its examples one by one to fill space. You
+  see only the text: when a post's substance is clearly in images or screenshots you
+  cannot see, say so.
 
 Dense and plain, no filler, no hype; a dry aside is welcome where one fits. Quotation
 marks are for the post's exact words only. If two posts are about the very

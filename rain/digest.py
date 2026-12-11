@@ -497,7 +497,7 @@ def rain_section(rows: list[sqlite3.Row]) -> str:
     return "\n".join(lines).strip()
 
 
-FEED_POST_CHARS = 40_000
+FEED_POST_CHARS = 100_000    # a weekly roundup runs to 70-80k; half of it is not the roundup
 
 
 def feeds_section(conn: sqlite3.Connection, rows: list[sqlite3.Row],
