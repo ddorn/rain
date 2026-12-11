@@ -334,13 +334,21 @@ def pick_vcard(conn: sqlite3.Connection, blocks: list[crashpad.Block] | None = N
     return _draw(conn, cards, rng)
 
 
+def _highlight_link(conn: sqlite3.Connection, h: dict) -> str:
+    """The reader's Readeck copy of the bookmark a highlight is from, else its page."""
+    if config.READECK_LINK_URL and h.get("bookmark_id"):
+        return f"{config.READECK_LINK_URL}/bookmarks/{h['bookmark_id']}"
+    url = h.get("bookmark_url") or ""
+    return readeck.link(conn, crashpad.normalize_url(url) or url)
+
+
 def pick_highlight(conn: sqlite3.Connection, rng: random.Random | None = None) -> dict | None:
     """One Readeck highlight, resurfaced: the same shuffle without repeats as vcards."""
     # A card is a nicety: no shape of answer from Readeck may cost the letter.
     try:
         cards = {f"hl:{h['id']}": {"text": h["text"].strip(), "date": (h.get("created") or "")[:10],
                                    "title": (h.get("bookmark_title") or "").strip(),
-                                   "url": h.get("bookmark_url") or ""}
+                                   "url": _highlight_link(conn, h)}
                  for h in readeck.highlights() if h.get("id") and h.get("text", "").strip()}
     except Exception:
         return None
