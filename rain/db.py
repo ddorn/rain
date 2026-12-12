@@ -187,6 +187,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "pipeline.idle_days": "0",
     "pipeline.topup_target": "8",
     "pipeline.topup_recency_ratio": "10",
+    "pipeline.revisit_per_run": "1",           # already-read bookmarks brought back each day
     "letters.daily_enabled": "1",
     "letters.essay_every_days": "7",
     "letters.essay_weekday": "5",              # 0 = Monday; 5 = Saturday; -1 = any day

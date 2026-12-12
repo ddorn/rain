@@ -1422,6 +1422,9 @@ def test_topup_prefers_unread() -> None:
     rest = [c["key"] for c in pipeline.topup_from_archive(conn, blocks, 3)]
     check("read ones only fill what the unread pile cannot",
           sum("/new" in k for k in rest) == 1 and sum("/read" in k for k in rest) == 2, str(rest))
+    again = [c["key"] for c in pipeline.topup_from_archive(conn, blocks, 0, revisit=1)]
+    check("one thing already read comes back even on a full day",
+          len(again) == 1 and "/read" in again[0], str(again))
     conn.close()
 
 

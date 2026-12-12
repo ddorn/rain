@@ -225,19 +225,25 @@ def sample_unseen(candidates: list[dict], n: int,
 
 def topup_from_archive(conn: sqlite3.Connection, blocks: list[crashpad.Block], n: int,
                        rng: random.Random | None = None,
-                       ratio: float = TOPUP_RECENCY_RATIO) -> list[dict]:
-    """Ingest up to n never-seen crashpad entries so a quiet run still has work."""
-    if n <= 0:
-        return []
-    # What the reader has not read comes first. Something already finished or archived
-    # in Readeck is drawn only once the unread pile cannot fill the run.
+                       ratio: float = TOPUP_RECENCY_RATIO, revisit: int = 0) -> list[dict]:
+    """Ingest never-seen crashpad entries so a quiet run still has work: up to n the
+    reader has not read, and `revisit` more that they have.
+
+    Unread comes first when filling a thin run; something finished or archived in
+    Readeck only fills what the unread pile cannot. The revisits are separate and are
+    drawn whatever else the run holds, from the whole archive evenly: an old thing
+    coming back is the point of them.
+    """
     cands = unseen_candidates(conn, blocks)
     done = readeck.read_urls(conn)
-    unread = [c for c in cands if c["key"] not in done]
-    picked = sample_unseen(unread, n, rng, ratio)
+    read = [c for c in cands if c["key"] in done]
+    back = sample_unseen(read, max(0, revisit), rng, 1.0)
+    picked = sample_unseen([c for c in cands if c["key"] not in done], max(0, n), rng, ratio)
     if len(picked) < n:
-        picked += sample_unseen([c for c in cands if c["key"] in done],
+        taken = {c["key"] for c in back}
+        picked += sample_unseen([c for c in read if c["key"] not in taken],
                                 n - len(picked), rng, ratio)
+    picked += back
     for c in picked:
         for at in sorted(c["ats"]):
             _upsert_source(conn, kind=c["kind"], key=c["key"], url=c["url"],
@@ -699,14 +705,19 @@ def run(kind: str = "daily", *, days: int | None = None, limit: int | None = Non
         target = 0 if idle else min(db.get_int(conn, "pipeline.topup_target",
                                                 TOPUP_TARGET), limit)
         stats["topup_sampled"] = 0
-        if len(todo) < target:
+        # A link being retried is not something new to read, so it does not count
+        # towards the target. One thing already read comes back each day regardless.
+        fresh = sum(1 for s in todo if not s["attempts"])
+        revisit = 0 if idle else db.get_int(conn, "pipeline.revisit_per_run", 1)
+        if fresh < target or revisit:
             ratio = db.get_float(conn, "pipeline.topup_recency_ratio",
                                  TOPUP_RECENCY_RATIO)
-            picked = topup_from_archive(conn, blocks, target - len(todo), ratio=ratio)
+            picked = topup_from_archive(conn, blocks, target - fresh, ratio=ratio,
+                                        revisit=revisit)
             stats["topup_sampled"] = len(picked)
             if picked:
                 db.log(conn, run_id, "info",
-                       f"only {len(todo)} source(s) queued; sampled {len(picked)} "
+                       f"{fresh} new source(s) queued; sampled {len(picked)} "
                        "never-seen from the archive (oldest "
                        f"{min(c['at'] for c in picked)[:10]})")
                 for c in sorted(picked, key=lambda c: c["at"], reverse=True):
