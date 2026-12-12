@@ -1404,6 +1404,27 @@ def test_read_and_links() -> None:
     conn.close()
 
 
+def test_topup_prefers_unread() -> None:
+    print("top-up takes unread bookmarks first")
+    from rain import pipeline, readeck
+
+    conn = db.connect(os.path.join(tempfile.mkdtemp(), "top.db"))
+    db.init(conn)
+    items = [{"id": f"r{i}", "url": f"https://e.com/read{i}", "created": "2025-03-01T08:00:00Z",
+              "is_archived": True} for i in range(6)]
+    items += [{"id": f"u{i}", "url": f"https://e.com/new{i}", "created": "2024-03-01T08:00:00Z"}
+              for i in range(3)]
+    readeck.remember(conn, items)
+    blocks = readeck.blocks(items)
+    two = {c["key"] for c in pipeline.topup_from_archive(conn, blocks, 2)}
+    check("unread first, though the read ones are newer",
+          all("/new" in k for k in two) and len(two) == 2, str(two))
+    rest = [c["key"] for c in pipeline.topup_from_archive(conn, blocks, 3)]
+    check("read ones only fill what the unread pile cannot",
+          sum("/new" in k for k in rest) == 1 and sum("/read" in k for k in rest) == 2, str(rest))
+    conn.close()
+
+
 def test_delivery() -> None:
     print("letter delivery")
     from rain import digest, telegram
@@ -1450,7 +1471,7 @@ def main() -> int:
                test_paper_links,
                test_score_formula, test_score_in_sql, test_ranking_curve,
                test_daily_letter, test_vcard, test_safeguard_guard, test_new_sources,
-               test_forum, test_dailylog, test_readeck, test_telegram, test_lockdown, test_review_fixes, test_read_and_links,
+               test_forum, test_dailylog, test_readeck, test_telegram, test_lockdown, test_review_fixes, test_read_and_links, test_topup_prefers_unread,
                test_delivery):
         fn()
     print()

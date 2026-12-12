@@ -229,7 +229,15 @@ def topup_from_archive(conn: sqlite3.Connection, blocks: list[crashpad.Block], n
     """Ingest up to n never-seen crashpad entries so a quiet run still has work."""
     if n <= 0:
         return []
-    picked = sample_unseen(unseen_candidates(conn, blocks), n, rng, ratio)
+    # What the reader has not read comes first. Something already finished or archived
+    # in Readeck is drawn only once the unread pile cannot fill the run.
+    cands = unseen_candidates(conn, blocks)
+    done = readeck.read_urls(conn)
+    unread = [c for c in cands if c["key"] not in done]
+    picked = sample_unseen(unread, n, rng, ratio)
+    if len(picked) < n:
+        picked += sample_unseen([c for c in cands if c["key"] in done],
+                                n - len(picked), rng, ratio)
     for c in picked:
         for at in sorted(c["ats"]):
             _upsert_source(conn, kind=c["kind"], key=c["key"], url=c["url"],
