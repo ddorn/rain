@@ -53,6 +53,7 @@ instead be `KEY=value` lines in `secrets.env`.
 | `RAIN_READECK_LINK_URL` | Readeck's address as you open it; letter links then go to your Readeck copy |
 | `RAIN_DAILY_LOG` | Path to the daily log; unset means no `#rain` or `#vcard` |
 | `RAIN_ROOT`, `RAIN_DATA` | Code and data directories (default `/opt/rain`, `$RAIN_ROOT/data`) |
+| `RAIN_USAGE_CAPS` | `1` to read plan usage and stop near its limits. Off by default: a `setup-token` token is refused there. A run is bounded anyway by 40 sources and 50 minutes |
 | `RAIN_HEALTHCHECK_URL` | Pinged after Telegram accepts the letter, `/fail` otherwise |
 | `RAIN_CLAUDE_BIN` | Default `claude` |
 

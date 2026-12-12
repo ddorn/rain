@@ -160,7 +160,8 @@ def cmd_doctor(args) -> int:
                                  else "not configured"))
     report("claude lockdown", claude_tools)
     report("claude login", claude_login)
-    report("plan usage", plan_usage)
+    if config.USAGE_CAPS:
+        report("plan usage", plan_usage)
     if args.telegram:
         report("Telegram", telegram_send)
     return 1 if failed else 0

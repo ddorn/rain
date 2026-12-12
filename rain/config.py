@@ -36,6 +36,10 @@ CLAUDE_CREDENTIALS = Path(os.environ.get(
 # The day the setup-token token stops working (YYYY-MM-DD), so the letter can warn.
 CLAUDE_TOKEN_EXPIRES = os.environ.get("RAIN_CLAUDE_TOKEN_EXPIRES", "")
 # Pinged after a daily run: plain on success, with /fail otherwise. Unset = no ping.
+# Reading plan usage, to stop a run near the plan's limit. Off unless asked for: a token
+# from `claude setup-token` is refused by the usage endpoint, and a warning that can
+# never clear only teaches the reader to skip the status block.
+USAGE_CAPS = os.environ.get("RAIN_USAGE_CAPS", "") == "1"
 HEALTHCHECK_URL = os.environ.get("RAIN_HEALTHCHECK_URL", "").rstrip("/")
 
 PBKDF2_ITERATIONS = 240_000

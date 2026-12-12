@@ -800,7 +800,7 @@ def run(kind: str = "daily", *, days: int | None = None, limit: int | None = Non
         # The 5-hour window can roll over mid-run, which reads as a negative delta.
         stats["five_hour_delta"] = max(0.0, round(after.five_hour - before.five_hour, 2))
         stats["seven_day_delta"] = max(0.0, round(after.seven_day - before.seven_day, 2))
-    else:
+    elif config.USAGE_CAPS:
         stats["usage_unavailable"] = True
 
     stats["cost_usd"] = round(stats["cost_usd"], 4)

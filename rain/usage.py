@@ -42,6 +42,8 @@ def read(retries: int = 3) -> Usage:
     work - which is exactly when a run finishes and wants its 'after' reading. A
     missing reading silently drops that run from the usage graphs.
     """
+    if not config.USAGE_CAPS:
+        return Usage(ok=False, error="off (set RAIN_USAGE_CAPS=1 to read plan usage)")
     last = "unknown error"
     for attempt in range(retries):
         token = _access_token()   # re-read: the CLI may have refreshed it mid-run
@@ -94,7 +96,7 @@ def snapshot(conn: sqlite3.Connection, phase: str, run_id: int | None = None) ->
              u.five_hour_reset, u.seven_day_reset),
         )
         conn.commit()
-    else:
+    elif config.USAGE_CAPS:
         db.log(conn, run_id, "warn",
                f"could not read plan usage ({phase}): {u.error} - "
                "this run will be missing from the usage graphs")
