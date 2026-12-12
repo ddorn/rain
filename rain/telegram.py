@@ -9,6 +9,7 @@ from __future__ import annotations
 import html
 import json
 import re
+import socket
 import time
 import urllib.error
 import urllib.request
@@ -19,6 +20,7 @@ from . import config
 
 API = "https://api.telegram.org/bot{token}/sendMessage"
 PHOTO_API = "https://api.telegram.org/bot{token}/sendPhoto"
+RETRY_WAITS = (10, 30)          # seconds, after a network error before anything was sent
 PHOTO_MAX_BYTES = 10_000_000    # Telegram's limit for a photo
 # A picture in a letter is a line of its own: ![caption](path to a file rain stored).
 PHOTO_RE = re.compile(r"^!\[([^\]]*)\]\(([^)\s]+)\)$")
@@ -96,7 +98,7 @@ def messages(markdown: str) -> list[str]:
 
 
 def _post(token: str, payload: dict, timeout: int, retry: bool = True,
-          photo: tuple[str, bytes] | None = None) -> tuple[bool, str]:
+          photo: tuple[str, bytes] | None = None, tries: int = 0) -> tuple[bool, str]:
     if photo:
         # A file upload is a multipart form; the other fields ride along as text parts.
         boundary = uuid.uuid4().hex
@@ -128,8 +130,14 @@ def _post(token: str, payload: dict, timeout: int, retry: bool = True,
             return _post(token, payload, timeout, retry=False, photo=photo)
         return False, f"HTTP {exc.code}: {detail[:300]}"
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        # The request URL holds the bot token, so only the kind of error is reported.
-        return False, type(exc).__name__
+        reason = getattr(exc, "reason", exc)
+        # A failed lookup or a refused connection means nothing was sent, so trying
+        # again cannot send a message twice. A timeout might have gone through: no retry.
+        if isinstance(reason, (socket.gaierror, ConnectionRefusedError)) and tries < len(RETRY_WAITS):
+            time.sleep(RETRY_WAITS[tries])
+            return _post(token, payload, timeout, retry=retry, photo=photo, tries=tries + 1)
+        # The request URL holds the bot token; the reason (an OS error) never does.
+        return False, f"{type(exc).__name__}: {type(reason).__name__}: {reason}"[:200]
 
 
 def stored_photo(path: str) -> Path | None:

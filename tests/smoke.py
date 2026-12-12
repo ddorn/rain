@@ -1550,6 +1550,39 @@ def test_images() -> None:
         config.READECK_URL, config.CONTENT_DIR = real_url, real_dir
         server.shutdown()
 
+    import urllib.error
+    import urllib.request
+    import socket
+    calls: list = []
+
+    class Ok:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return b'{"ok": true, "result": {"message_id": 9}}'
+
+    def flaky(req, timeout=0):
+        calls.append(1)
+        if len(calls) == 1:
+            raise urllib.error.URLError(socket.gaierror(-3, "Temporary failure in name resolution"))
+        return Ok()
+
+    def dead(req, timeout=0):
+        calls.append(1)
+        raise urllib.error.URLError(TimeoutError("timed out"))
+
+    real_open, real_waits = urllib.request.urlopen, telegram.RETRY_WAITS
+    telegram.RETRY_WAITS = (0, 0)
+    try:
+        urllib.request.urlopen = flaky
+        check("a failed lookup is tried again", telegram._post("SECRET", {}, 5) == (True, "9"))
+        calls.clear()
+        urllib.request.urlopen = dead
+        ok, why = telegram._post("SECRET", {}, 5)
+        check("a timeout is not retried, and the reason is kept without the token",
+              not ok and len(calls) == 1 and "timed out" in why and "SECRET" not in why, why)
+    finally:
+        urllib.request.urlopen, telegram.RETRY_WAITS = real_open, real_waits
+
     res = claudecli.run("x", effort="extreme")
     check("an unknown effort level is refused before anything runs",
           not res.ok and "not run" in (res.error or ""), str(res.error))
