@@ -210,8 +210,8 @@ paragraphs, `> ` for quotes, and markdown links. No tables, no HTML.
 
 You may show at most two of the images. To show one, put its label, such as [image 3],
 alone on a line of its own where the picture belongs. Show one only when it carries
-something the words cannot, such as a chart or a diagram, never as decoration. Do not
-write image labels anywhere else.
+something the words cannot, such as a chart, a diagram, or the mood of a scene, never as
+decoration. Do not write image labels anywhere else.
 
 OUTPUT
 Return ONLY valid JSON, with no prose and no markdown fences, in exactly this shape:
@@ -251,8 +251,8 @@ Markdown only: `### ` headings, paragraphs, links. No tables, no HTML.
 
 You may show at most two of the images. To show one, put its label, such as [image 3],
 alone on a line of its own where the picture belongs. Show one only when it carries
-something the words cannot, such as a chart or a diagram, never as decoration. Do not
-write image labels anywhere else.
+something the words cannot, such as a chart, a diagram, or the mood of a scene, never as
+decoration. Do not write image labels anywhere else.
 
 OUTPUT
 Return ONLY valid JSON, with no prose and no markdown fences, in exactly this shape:
