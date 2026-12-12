@@ -108,6 +108,7 @@ CREATE TABLE IF NOT EXISTS claude_calls (
     cost_usd    REAL,
     input_tokens  INTEGER,
     output_tokens INTEGER,
+    thinking_tokens INTEGER,
     error       TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_calls_ts ON claude_calls(ts);
@@ -279,6 +280,7 @@ def _migrate_columns(conn: sqlite3.Connection) -> None:
                     "origin": "TEXT"},         # NULL = saved by hand; else the feed's site
         "digests": {"vcard_json": "TEXT"},     # daily: the vcard or highlight atop it
         "readeck_items": {"is_read": "INTEGER NOT NULL DEFAULT 0"},
+        "claude_calls": {"thinking_tokens": "INTEGER"},
     }
     for table, columns in wanted.items():
         have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}

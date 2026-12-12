@@ -137,7 +137,7 @@ def cmd_doctor(args) -> int:
 
     def claude_login() -> str:
         res = claudecli.run("Reply with the word OK.", model="sonnet", expect_json=False,
-                            timeout=120)
+                            effort="low", timeout=120)
         if not res.ok:
             raise RuntimeError(res.error)
         return f"answered ({res.model})"

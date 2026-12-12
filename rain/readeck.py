@@ -14,6 +14,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from html.parser import HTMLParser
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import config, crashpad, db
@@ -21,6 +22,10 @@ from .fetch import MAX_CHARS, Fetched, PageMeta
 
 PAGE = 100
 FEED_LABEL = "feed"
+MAX_IMAGES = 6              # per article, the first ones big enough to be content
+MIN_IMAGE_SIDE = 200        # px; smaller is an icon, an avatar or a spacer
+MAX_IMAGE_BYTES = 3_500_000
+IMAGE_MAGIC = ((b"\xff\xd8\xff", ".jpg"), (b"\x89PNG\r\n\x1a\n", ".png"), (b"GIF8", ".gif"))
 
 
 class ReadeckError(RuntimeError):
@@ -175,6 +180,7 @@ class _Text(HTMLParser):
         self.out: list[str] = []
         self.skip = 0
         self.quote = 0
+        self.imgs: list[dict] = []
 
     def _break(self) -> None:
         self.out.append("\n\n" + ("> " if self.quote else ""))
@@ -190,6 +196,13 @@ class _Text(HTMLParser):
                 self.out.append("#" * int(tag[1]) + " ")
             elif tag == "li":
                 self.out.append("- ")
+        elif tag == "img" and not self.skip:
+            # Kept as a mark in the text; article() decides which ones become [image N].
+            self.imgs.append(dict(attrs))
+            self.out.append(f"\n\n\x00{len(self.imgs) - 1}\x00\n\n")
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
 
     def handle_endtag(self, tag):
         if tag in self.SKIP:
@@ -204,7 +217,11 @@ class _Text(HTMLParser):
             self.out.append(re.sub(r"\s+", " ", data))
 
 
-def html_to_text(html: str) -> str:
+IMG_MARK_RE = re.compile(r"\x00(\d+)\x00")
+
+
+def _parse(html: str) -> tuple[str, list[dict]]:
+    """The text, with a mark where each picture stood, and the pictures' attributes."""
     parser = _Text()
     parser.feed(html)
     parser.close()
@@ -218,25 +235,86 @@ def html_to_text(html: str) -> str:
             text.append("")
         text.append(line)
         blank = False
-    return "\n".join(text)
+    return "\n".join(text), parser.imgs
 
 
-def article(item: sqlite3.Row, *, min_chars: int = 1500) -> Fetched:
-    """The bookmark's text as Readeck extracted it, or why it is not usable."""
+def html_to_text(html: str) -> str:
+    text, _ = _parse(html)
+    return re.sub(r"\n{3,}", "\n\n", IMG_MARK_RE.sub("", text)).strip()
+
+
+def _side(img: dict, key: str) -> int:
+    try:
+        return int(float(img.get(key) or 0))
+    except ValueError:
+        return 0
+
+
+def _fetch_image(src: str, dest: Path) -> str | None:
+    """Store one of Readeck's own copies of a picture; the path, or None. Only Readeck
+    is ever asked: the article names the address, and rain must not be sent elsewhere."""
+    if not src.startswith(f"{config.READECK_URL}/bm/"):
+        return None
+    try:
+        with urllib.request.urlopen(src, timeout=30) as resp:
+            if not resp.url.startswith(f"{config.READECK_URL}/bm/"):
+                return None         # redirected away from Readeck
+            data = resp.read(MAX_IMAGE_BYTES + 1)
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return None
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        ext = ".webp"
+    else:
+        ext = next((e for magic, e in IMAGE_MAGIC if data.startswith(magic)), "")
+    if not ext or not 500 < len(data) <= MAX_IMAGE_BYTES:
+        return None
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    path = dest.with_suffix(ext)
+    path.write_bytes(data)
+    return str(path)
+
+
+def _cite_images(text: str, imgs: list[dict], media_dir: Path | None) -> tuple[str, list[str]]:
+    """Turn the first few real pictures into "[image N]" and store their files."""
+    paths: list[str] = []
+
+    def cite(m: re.Match) -> str:
+        img = imgs[int(m.group(1))]
+        w, h = _side(img, "width"), _side(img, "height")
+        alt = " ".join((img.get("alt") or "").split())[:200]
+        if media_dir is None or (w and w < MIN_IMAGE_SIDE) or (h and h < MIN_IMAGE_SIDE):
+            return ""
+        got = (_fetch_image(img.get("src") or "", media_dir / str(len(paths) + 1))
+               if len(paths) < MAX_IMAGES else None)
+        if not got:
+            return f"[image not included{': ' + alt if alt else ''}]"
+        paths.append(got)
+        return f"[image {len(paths)}]" + (f" ({alt})" if alt else "")
+
+    text = IMG_MARK_RE.sub(cite, text).replace("\x00", "")
+    return re.sub(r"\n{3,}", "\n\n", text).strip(), paths
+
+
+def article(item: sqlite3.Row, *, min_chars: int = 1500,
+            media_dir: Path | None = None) -> Fetched:
+    """The bookmark's text as Readeck extracted it, or why it is not usable. With
+    `media_dir`, its first few pictures are stored there and cited as [image N]."""
     if not item["has_article"]:
         return Fetched(ok=False, title=item["title"] or "", error="Readeck has no article text")
     try:
         html = _get(f"/bookmarks/{item['bookmark_id']}/article")
     except ReadeckError as exc:
         return Fetched(ok=False, title=item["title"] or "", error=str(exc))
-    text = html_to_text(html if isinstance(html, str) else "")
-    truncated = len(text) > MAX_CHARS
-    text = text[:MAX_CHARS]
-    if len(text) < min_chars:
-        return Fetched(ok=False, title=item["title"] or "", chars=len(text),
-                       error=f"only {len(text)} chars of readable text in Readeck (needs {min_chars})")
+    marked, imgs = _parse(html if isinstance(html, str) else "")
+    plain = IMG_MARK_RE.sub("", marked)
+    if len(plain) < min_chars:
+        return Fetched(ok=False, title=item["title"] or "", chars=len(plain),
+                       error=f"only {len(plain)} chars of readable text in Readeck (needs {min_chars})")
+    # Pictures past the cut are not fetched: the mark is cut away with the text.
+    truncated = len(marked) > MAX_CHARS
+    text, images = _cite_images(marked[:MAX_CHARS], imgs, media_dir)
     return Fetched(ok=True, markdown=text, title=item["title"] or "", chars=len(text),
-                   truncated=truncated, author=", ".join(meta(item).authors[:2]))
+                   truncated=truncated, author=", ".join(meta(item).authors[:2]), images=images)
 
 
 def freshness(items: list[dict] | None = None) -> dict:

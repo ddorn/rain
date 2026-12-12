@@ -27,6 +27,7 @@ class Fetched:
     paper_url: str = ""         # the PDF whose full text was appended to the page
     paper_missing: str = ""     # a paper sits behind this page but could not be read: why
     paper_title: str = ""       # the landing page's own title for that paper
+    images: list[str] = field(default_factory=list)   # local files the text cites as [image N]
 
 
 def _parse_header(markdown: str) -> tuple[str, str]:
@@ -236,7 +237,7 @@ def combine(page: Fetched, paper: Fetched, pdf_url: str) -> Fetched:
     title = title or page.paper_title or paper.title
     return Fetched(ok=True, markdown=md, title=title, chars=len(md),
                    truncated=truncated, author=page.author, paper_url=pdf_url,
-                   paper_title=page.paper_title)
+                   paper_title=page.paper_title, images=page.images if page.ok else [])
 
 
 def fetch_paper(pdf_url: str, title: str, *, trusted: bool = False,

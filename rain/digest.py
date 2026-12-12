@@ -34,7 +34,8 @@ SOURCE_CHARS = 60_000        # per source in the daily letter
 TOTAL_CHARS = 450_000        # whole daily prompt budget for source text
 ESSAY_SOURCE_CHARS = 90_000  # per source in the essay
 CRASHPAD_STALE_DAYS = 3
-MAX_LETTER_IMAGES = 40       # tweet images passed to the letter model
+MAX_LETTER_IMAGES = 40       # images passed to one letter-writing call
+MAX_PLACED_IMAGES = 2        # pictures one letter section may show
 
 
 def _utcnow() -> datetime:
@@ -85,6 +86,8 @@ def guarded_run(conn: sqlite3.Connection, run_id: int | None, kind: str, items: 
     the call is made without them. `render(items)` returns the prompt and its images.
     """
     model = _model(conn)
+    # How hard the letter models think. Empty leaves it to the CLI's default.
+    effort = (db.get_setting(conn, "letters.effort", "high") or "").strip() or None
     cost = 0.0
 
     def call(subset: list, m: str, probe: bool = False) -> claudecli.ClaudeResult:
@@ -93,7 +96,8 @@ def guarded_run(conn: sqlite3.Connection, run_id: int | None, kind: str, items: 
         if probe:
             res = claudecli.run_json(prompt + PROBE_SUFFIX, model=m, timeout=PROBE_TIMEOUT)
         else:
-            res = claudecli.run_json(prompt, model=m, timeout=timeout, images=images or None)
+            res = claudecli.run_json(prompt, model=m, timeout=timeout, images=images or None,
+                                     effort=effort)
         pipeline._record_call(conn, run_id, None, kind, res)
         cost += res.cost_usd or 0.0
         return res
@@ -464,28 +468,54 @@ def _source_images(s: sqlite3.Row) -> list[str]:
         return []
 
 
+IMAGE_REF_RE = re.compile(r"\[image (\d+)\]")
+
+
+def _cite(doc: str, own: list[str], images: list[str]) -> str:
+    """Renumber one source's "[image N]" so the number is unique across the prompt,
+    adding the files it cites to `images`. A source numbers its own from 1; a picture
+    cut away with truncated text, or past the letter's limit, is not passed."""
+    numbers: dict[int, int] = {}
+
+    def renumber(m: re.Match) -> str:
+        n = int(m.group(1))
+        if n not in numbers:
+            if not 1 <= n <= len(own) or len(images) >= MAX_LETTER_IMAGES:
+                return "[image not included]"
+            images.append(own[n - 1])
+            numbers[n] = len(images)
+        return f"[image {numbers[n]}]"
+
+    return IMAGE_REF_RE.sub(renumber, doc)
+
+
 def _letter_docs(conn: sqlite3.Connection, rows: list[sqlite3.Row],
                  per: int) -> tuple[str, list[str]]:
-    """The resources for the letter prompt, and the images they cite in order.
-
-    Each tweet numbers its own images from 1; they are renumbered here so that
-    "[image N]" is unique across the whole prompt.
-    """
+    """The resources for the letter prompt, and the images they cite in order."""
     docs, images = [], []
     for s in rows:
-        doc = _source_doc(conn, s, per)
-        own = _source_images(s)
-        room = MAX_LETTER_IMAGES - len(images)
-        if own and room > 0:
-            offset = len(images)
-            own = own[:room]
-            doc = re.sub(r"\[image (\d+)\]",
-                         lambda m: (f"[image {int(m.group(1)) + offset}]"
-                                    if int(m.group(1)) <= len(own) else "[image not included]"),
-                         doc)
-            images += own
-        docs.append(doc)
+        docs.append(_cite(_source_doc(conn, s, per), _source_images(s), images))
     return "\n\n".join(docs), images
+
+
+def place_images(body: str, images: list[str], limit: int = MAX_PLACED_IMAGES) -> str:
+    """The letter may show a picture by putting its "[image N]" on a line of its own.
+    That line becomes a markdown picture of the stored file, which Telegram sends in
+    place; any other mention of an image number is taken out."""
+    placed: list[str] = []
+    out = []
+    for block in re.split(r"\n\s*\n", body):
+        m = re.fullmatch(r"\s*\[image (\d+)\]\s*", block)
+        if m:
+            n = int(m.group(1))
+            if 1 <= n <= len(images) and images[n - 1] not in placed and len(placed) < limit:
+                placed.append(images[n - 1])
+                out.append(f"![]({images[n - 1]})")
+            continue
+        block = re.sub(r"[ \t]*\(?\[image (?:\d+|not included)\]\)?", "", block)
+        if block.strip():
+            out.append(block)
+    return "\n\n".join(out)
 
 
 def rain_section(rows: list[sqlite3.Row]) -> str:
@@ -512,19 +542,22 @@ def feeds_section(conn: sqlite3.Connection, rows: list[sqlite3.Row],
                   run_id: int | None) -> tuple[str, float]:
     """The 'From your feeds' section, and what it cost."""
     def render(subset: list[sqlite3.Row]) -> tuple[str, list[str]]:
+        images: list[str] = []
         docs = "\n\n".join(
             f'<post feed="{s["origin"]}" url="{readeck.link(conn, s["url"])}" '
             f'published="{s["last_seen"]}">\n'
-            f"Title: {s['title'] or s['url']}\n\n{_read_content(s, FEED_POST_CHARS)}\n</post>"
+            f"Title: {s['title'] or s['url']}\n\n"
+            f"{_cite(_read_content(s, FEED_POST_CHARS), _source_images(s), images)}\n</post>"
             for s in subset)
         return prompts.render(
             pipeline.prompt_for(conn, "prompt.feeds"),
             profile=pipeline.prompt_for(conn, "profile"), n_posts=len(subset), posts=docs,
-        ), []
+        ), images
 
     g = guarded_run(conn, run_id, "feeds", rows, render, timeout=1500)
     res = g.res
     body = ((res.data or {}).get("body") or "").strip() if res.ok and isinstance(res.data, dict) else ""
+    body = place_images(body, render(g.kept)[1])
     if body and g.dropped:
         body += "\n\nLeft out (refused by Claude's safeguards): " + ", ".join(
             f"[{s['title'] or s['url']}]({readeck.link(conn, s['url'])})" for s in g.dropped)
@@ -615,7 +648,7 @@ def write_daily(conn: sqlite3.Connection, run_id: int | None = None,
     res = g.res
     cost += g.cost
     data = res.data if res.ok and isinstance(res.data, dict) else {}
-    body = (data.get("body") or "").strip()
+    body = place_images((data.get("body") or "").strip(), render(g.kept)[1])
     if not body:
         err = res.error or "no body in the response"
         return _store(conn, status="failed", title=title_for("Letter failed"),

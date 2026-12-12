@@ -26,6 +26,7 @@ class ClaudeResult:
     cost_usd: float | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
+    thinking_tokens: int | None = None   # part of output_tokens, when the CLI says
     model: str | None = None
     num_turns: int | None = None
     repaired: bool = False
@@ -93,6 +94,7 @@ off mid-way, drop the incomplete trailing element so that what remains is valid.
 """
 
 
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
 MEDIA_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
                ".gif": "image/gif", ".webp": "image/webp"}
 
@@ -252,6 +254,7 @@ def run(
     timeout: int = 900,
     expect_json: bool = True,
     images: list[str] | None = None,
+    effort: str | None = None,
 ) -> ClaudeResult:
     """Run claude headlessly with the prompt on stdin.
 
@@ -267,6 +270,10 @@ def run(
     except LockdownError as exc:
         return ClaudeResult(ok=False, error=f"not run: {exc}")
     cmd = [config.CLAUDE_BIN, "-p", "--model", model, *lockdown_flags(allowed_tools)]
+    if effort:
+        if effort not in EFFORTS:
+            return ClaudeResult(ok=False, error=f"not run: unknown effort {effort!r}")
+        cmd += ["--effort", effort]
     payload = prompt
     if images:
         cmd += ["--input-format", "stream-json", "--output-format", "stream-json",
@@ -329,6 +336,7 @@ def run(
         + (usage.get("cache_read_input_tokens") or 0)
         + (usage.get("cache_creation_input_tokens") or 0),
         output_tokens=usage.get("output_tokens"),
+        thinking_tokens=(usage.get("output_tokens_details") or {}).get("thinking_tokens"),
         num_turns=envelope.get("num_turns"),
         model=next(iter((envelope.get("modelUsage") or {}).keys()), model),
     )

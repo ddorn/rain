@@ -75,6 +75,10 @@ python -m rain.cli scan                  list what a run would pick up, without 
 older bookmarks from the archive so there is still something to read. It takes a lock, so two runs cannot overlap, and exits non-zero unless the run
 finished and Telegram accepted the letter.
 
+The first six real pictures of an article (Readeck's own copies, never the original site) are read along with its text. A letter may show
+up to two of them per section, sent as Telegram photos in place. The letter and essay calls run with `--effort high` (setting
+`letters.effort`; empty leaves the CLI default), and each call's thinking tokens are recorded in `claude_calls`.
+
 ## Running it safely
 
 Claude reads web pages and saved articles, so treat its input as hostile:

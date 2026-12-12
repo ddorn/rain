@@ -12,10 +12,16 @@ import re
 import time
 import urllib.error
 import urllib.request
+import uuid
+from pathlib import Path
 
 from . import config
 
 API = "https://api.telegram.org/bot{token}/sendMessage"
+PHOTO_API = "https://api.telegram.org/bot{token}/sendPhoto"
+PHOTO_MAX_BYTES = 10_000_000    # Telegram's limit for a photo
+# A picture in a letter is a line of its own: ![caption](path to a file rain stored).
+PHOTO_RE = re.compile(r"^!\[([^\]]*)\]\(([^)\s]+)\)$")
 LIMIT = 4000        # under Telegram's 4096, counting the tags
 
 LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^\s()]+(?:\([^\s()]*\))?[^\s()]*)\)")
@@ -89,10 +95,24 @@ def messages(markdown: str) -> list[str]:
     return out
 
 
-def _post(token: str, payload: dict, timeout: int, retry: bool = True) -> tuple[bool, str]:
-    req = urllib.request.Request(
-        API.format(token=token), data=json.dumps(payload).encode("utf-8"), method="POST",
-        headers={"Content-Type": "application/json"})
+def _post(token: str, payload: dict, timeout: int, retry: bool = True,
+          photo: tuple[str, bytes] | None = None) -> tuple[bool, str]:
+    if photo:
+        # A file upload is a multipart form; the other fields ride along as text parts.
+        boundary = uuid.uuid4().hex
+        parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'
+                 .encode("utf-8") for k, v in payload.items()]
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; '
+                     f'filename="{photo[0]}"\r\nContent-Type: application/octet-stream'
+                     f'\r\n\r\n'.encode("utf-8") + photo[1] + b"\r\n")
+        req = urllib.request.Request(
+            PHOTO_API.format(token=token), data=b"".join(parts) + f"--{boundary}--\r\n".encode(),
+            method="POST",
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    else:
+        req = urllib.request.Request(
+            API.format(token=token), data=json.dumps(payload).encode("utf-8"), method="POST",
+            headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = json.loads(resp.read().decode("utf-8") or "{}")
@@ -105,18 +125,73 @@ def _post(token: str, payload: dict, timeout: int, retry: bool = True) -> tuple[
         if exc.code == 429 and retry:
             # Telegram says how long to wait; a letter and its reports can come in a burst.
             time.sleep(min(int(exc.headers.get("Retry-After") or 5), 60))
-            return _post(token, payload, timeout, retry=False)
+            return _post(token, payload, timeout, retry=False, photo=photo)
         return False, f"HTTP {exc.code}: {detail[:300]}"
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         # The request URL holds the bot token, so only the kind of error is reported.
         return False, type(exc).__name__
 
 
+def stored_photo(path: str) -> Path | None:
+    """The file to send for a picture line, or None. Only a file rain itself stored is
+    ever sent: the path comes out of a model-written letter, and the bot must not be
+    talked into posting some other file."""
+    try:
+        p = Path(path).resolve()
+        root = config.CONTENT_DIR.resolve()
+        if root in p.parents and p.is_file() and 0 < p.stat().st_size <= PHOTO_MAX_BYTES:
+            return p
+    except OSError:
+        pass
+    return None
+
+
+def segments(markdown: str) -> list[tuple[str, str, str]]:
+    """The letter as ("text", markdown, "") and ("photo", path, caption) in order."""
+    out: list[tuple[str, str, str]] = []
+    text: list[str] = []
+    for block in re.split(r"\n\s*\n", markdown.strip()):
+        m = PHOTO_RE.match(block.strip())
+        if not m:
+            text.append(block)
+            continue
+        if text:
+            out.append(("text", "\n\n".join(text), ""))
+            text = []
+        out.append(("photo", m.group(2), m.group(1)))
+    if text:
+        out.append(("text", "\n\n".join(text), ""))
+    return out
+
+
 def send(markdown: str, *, timeout: int = 30) -> tuple[bool, str]:
-    """Send markdown as one or more messages. Returns (ok, last message id or error)."""
+    """Send markdown as one or more messages, its pictures in place between them.
+    Returns (ok, last message id or error). A picture that cannot be sent becomes a
+    line saying so: the words matter more."""
     token, chat = config.secret("TELEGRAM_BOT_TOKEN"), config.secret("TELEGRAM_CHAT_ID")
     if not token or not chat:
         return False, "TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is not set"
+    last = "nothing to send"
+    for kind, body, caption in segments(markdown):
+        if kind == "photo":
+            path = stored_photo(body)
+            sent = False
+            if path:
+                fields = {"chat_id": chat, **({"caption": caption[:1000]} if caption else {})}
+                sent, why = _post(token, fields, timeout * 2, photo=(path.name, path.read_bytes()))
+                last = why if sent else last
+            if not sent:
+                ok, last = _send_text(token, chat, "*(a picture could not be sent)*", timeout)
+                if not ok:
+                    return False, last
+            continue
+        ok, last = _send_text(token, chat, body, timeout)
+        if not ok:
+            return False, last
+    return True, last
+
+
+def _send_text(token: str, chat: str, markdown: str, timeout: int) -> tuple[bool, str]:
     last = "nothing to send"
     for text in messages(markdown):
         base = {"chat_id": chat, "link_preview_options": {"is_disabled": True}}

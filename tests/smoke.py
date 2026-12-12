@@ -1466,6 +1466,95 @@ def test_delivery() -> None:
     conn.close()
 
 
+def test_images() -> None:
+    print("images in and out of the letter")
+    import http.server
+    import threading
+    from pathlib import Path
+    from rain import claudecli, config, digest, readeck, telegram
+
+    jpeg = b"\xff\xd8\xff" + b"0" * 2000
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = jpeg if self.path.endswith(".jpg") else b"<svg/>" * 200
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    real_url, real_dir = config.READECK_URL, config.CONTENT_DIR
+    tmp = Path(tempfile.mkdtemp())
+    try:
+        config.READECK_URL = f"http://127.0.0.1:{server.server_port}"
+        config.CONTENT_DIR = tmp
+        base = config.READECK_URL + "/bm/ab/abc/_resources"
+        html = (f'<p>Before.</p><figure><img src="{base}/chart.jpg" width="1200" height="600" '
+                f'alt="A chart"/></figure><p>Middle.</p><img src="{base}/icon.jpg" width="32" '
+                f'height="32"><img src="https://evil.example/x.jpg" width="900" height="900">'
+                f'<img src="{base}/drawing.svg"><p>After.</p>'
+                + "".join(f'<img src="{base}/{n}.jpg">' for n in range(8)))
+        check("plain text carries no trace of pictures",
+              readeck.html_to_text(html) == "Before.\n\nMiddle.\n\nAfter.", repr(readeck.html_to_text(html)))
+        marked, imgs = readeck._parse(html)
+        text, paths = readeck._cite_images(marked, imgs, tmp / "source-1")
+        check("the first real pictures are stored and cited in place",
+              text.startswith("Before.\n\n[image 1] (A chart)\n\nMiddle.")
+              and len(paths) == readeck.MAX_IMAGES and all(Path(p).exists() for p in paths),
+              text[:200])
+        check("an icon is dropped without a word", "icon" not in text and text.count("[image") == 11,
+              str(text.count("[image")))
+        check("a picture outside Readeck, or not a picture, is never fetched",
+              text.count("[image not included]") == 5, text)
+
+        images: list[str] = []
+        a = digest._cite("x [image 2] y [image 9] z [image 2]", ["/a/1.jpg", "/a/2.jpg"], images)
+        b = digest._cite("[image 1]", ["/b/1.jpg"], images)
+        check("each prompt numbers its pictures once, across sources",
+              a == "x [image 1] y [image not included] z [image 1]" and b == "[image 2]"
+              and images == ["/a/2.jpg", "/b/1.jpg"], f"{a} | {b} | {images}")
+
+        body = ("Intro, see [image 1].\n\n[image 2]\n\nMore.\n\n[image 7]\n\n[image 1]\n\n"
+                "[image 3]\n\nEnd.")
+        placed = digest.place_images(body, paths)
+        check("a label on its own line becomes a picture, at most two, the rest goes",
+              placed == f"Intro, see.\n\n![]({paths[1]})\n\nMore.\n\n![]({paths[0]})\n\nEnd.",
+              placed)
+
+        segs = telegram.segments(f"Hello\n\nthere\n\n![]({paths[0]})\n\nBye")
+        check("the letter is sent as text, picture, text",
+              [k for k, _, _ in segs] == ["text", "photo", "text"] and segs[0][1] == "Hello\n\nthere",
+              str(segs))
+        check("only a file rain stored can be sent as a picture",
+              telegram.stored_photo(paths[0]) is not None
+              and telegram.stored_photo("/etc/passwd") is None
+              and telegram.stored_photo(str(tmp / ".." / "x")) is None)
+
+        sent: list = []
+        real_post, real_secret = telegram._post, config.secret
+        telegram._post = lambda token, payload, timeout, retry=True, photo=None: (
+            sent.append(("photo" if photo else "text", payload)) or (True, "1"))
+        config.secret = lambda k: "x"
+        try:
+            ok, _ = telegram.send(f"Hello\n\n![]({paths[0]})\n\n![](/etc/passwd)\n\nBye")
+        finally:
+            telegram._post, config.secret = real_post, real_secret
+        check("a picture that cannot be sent is said, and the letter still goes",
+              ok and [k for k, _ in sent] == ["text", "photo", "text", "text"]
+              and "could not be sent" in sent[2][1]["text"], str(sent))
+    finally:
+        config.READECK_URL, config.CONTENT_DIR = real_url, real_dir
+        server.shutdown()
+
+    res = claudecli.run("x", effort="extreme")
+    check("an unknown effort level is refused before anything runs",
+          not res.ok and "not run" in (res.error or ""), str(res.error))
+
+
 def main() -> int:
     for fn in (test_crashpad, test_adjusted_priority, test_feed_order,
                test_mdlite, test_fts_query, test_fts_lifecycle, test_extract_json,
@@ -1475,7 +1564,7 @@ def main() -> int:
                test_score_formula, test_score_in_sql, test_ranking_curve,
                test_daily_letter, test_vcard, test_safeguard_guard, test_new_sources,
                test_forum, test_dailylog, test_readeck, test_telegram, test_lockdown, test_review_fixes, test_read_and_links, test_topup_prefers_unread,
-               test_delivery):
+               test_delivery, test_images):
         fn()
     print()
     if FAILURES:

@@ -100,6 +100,10 @@ be empty, stale or wrong, so sanity-check it against the document:
 {{content}}
 </resource>
 
+The resource's first few images, if it has any, are included after this prompt, labelled
+[image N] where the text cites them. Read them as part of the document. Do not write
+image labels in your output.
+
 TASK
 
 1. `resource_title`: the real title of the resource, as its author would give it. Read it
@@ -167,8 +171,8 @@ There are {{n_sources}} resources. Each one comes with its URL, title, author an
 text (long ones are truncated). One marked already_read="yes" is something the reader has
 finished: do not pitch it or summarise it; in a sentence or two, bring back the part most
 worth remembering, or say what it has to do with something else here. Tweets come as their thread (up to two tweets above the
-saved one), any quoted tweet, and the articles they link to; their attached images are
-included after this prompt, labelled [image N] in the order the text cites them - look at
+saved one), any quoted tweet, and the articles they link to. Images from the resources
+are included after this prompt, labelled [image N] where the text cites them - look at
 them, they often carry the actual content.
 <resources>
 {{sources}}
@@ -202,7 +206,12 @@ A commentary, not a list of summaries. Make the sources talk to each other.
 FORMAT
 
 Markdown. Use `## ` for section headings (a short, specific title per section), plain
-paragraphs, `> ` for quotes, and markdown links. No tables, no images, no HTML.
+paragraphs, `> ` for quotes, and markdown links. No tables, no HTML.
+
+You may show at most two of the images. To show one, put its label, such as [image 3],
+alone on a line of its own where the picture belongs. Show one only when it carries
+something the words cannot, such as a chart or a diagram, never as decoration. Do not
+write image labels anywhere else.
 
 OUTPUT
 Return ONLY valid JSON, with no prose and no markdown fences, in exactly this shape:
@@ -229,14 +238,21 @@ followed by the feed name in italics, then the summary.
 Let the length follow how much the post holds for this reader, not how long it is. Most
 need 40-70 words on the main claim and its most interesting specific. Go down to one
 sentence when there is little to say, and up to 200 words, as bullets, when a post covers
-several things worth knowing. Never list examples to fill space. Say so when the
-substance is in something you cannot see, such as images or video.
+several things worth knowing. Never list examples to fill space. Some posts come with
+their images, included after this prompt and labelled [image N] where the text cites
+them: look at them. Say so when the substance is in something you cannot see, such as a
+video or an image that is not included.
 
 Dense and plain, no filler, no hype; a dry aside is welcome where one fits. Quotation
 marks are for the post's exact words only. If two posts are about the very
 same question, you may say so in one sentence, but keep one heading per post.
 
-Markdown only: `### ` headings, paragraphs, links. No tables, no images, no HTML.
+Markdown only: `### ` headings, paragraphs, links. No tables, no HTML.
+
+You may show at most two of the images. To show one, put its label, such as [image 3],
+alone on a line of its own where the picture belongs. Show one only when it carries
+something the words cannot, such as a chart or a diagram, never as decoration. Do not
+write image labels anywhere else.
 
 OUTPUT
 Return ONLY valid JSON, with no prose and no markdown fences, in exactly this shape:

@@ -314,10 +314,11 @@ def _record_call(conn: sqlite3.Connection, run_id: int, source_id: int, kind: st
                  res: claudecli.ClaudeResult) -> None:
     conn.execute(
         "INSERT INTO claude_calls(run_id, source_id, ts, kind, model, ok, duration_ms, "
-        "cost_usd, input_tokens, output_tokens, error) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "cost_usd, input_tokens, output_tokens, thinking_tokens, error) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (run_id, source_id, db.now(), kind, res.model, int(res.ok), res.duration_ms,
-         res.cost_usd, res.input_tokens, res.output_tokens, res.error),
+         res.cost_usd, res.input_tokens, res.output_tokens, res.thinking_tokens,
+         res.error),
     )
     conn.commit()
 
@@ -359,7 +360,9 @@ def process_url_source(conn: sqlite3.Connection, source: sqlite3.Row, run_id: in
         return process_tweet_source(conn, source, run_id)
     min_chars = db.get_int(conn, "pipeline.min_content_chars", 1500)
     item = readeck.lookup(conn, url)
-    got = readeck.article(item, min_chars=min_chars) if item else fetch.Fetched(ok=False)
+    media = config.CONTENT_DIR / f"source-{source['id']}"
+    got = (readeck.article(item, min_chars=min_chars, media_dir=media) if item
+           else fetch.Fetched(ok=False))
     if not got.ok:
         # Readeck has only a stub (a paywall, a JS-only page): try rain's own readers.
         got = fetch.fetch_any(url, min_chars=min_chars)
@@ -383,7 +386,8 @@ def process_url_source(conn: sqlite3.Connection, source: sqlite3.Row, run_id: in
     if not make_droplets(conn):
         author = got.author or ", ".join(meta.authors[:2]) or None
         _mark_ok(conn, source["id"], title=(got.title or url)[:300], author=author,
-                 content_chars=got.chars, content_path=str(path))
+                 content_chars=got.chars, content_path=str(path),
+                 images=json.dumps(got.images))
         return {"status": "ok", "droplets": 0, "paper": paper}
 
     n_excerpts = int(got.chars / EXCERPT_CHARS_PER_EXTRA) + EXCERPT_BASE
@@ -397,7 +401,7 @@ def process_url_source(conn: sqlite3.Connection, source: sqlite3.Row, run_id: in
         seen_on=source["last_seen"],
         content=got.markdown,
     )
-    res = claudecli.run_json(prompt, model="sonnet")
+    res = claudecli.run_json(prompt, model="sonnet", images=got.images or None)
     _record_call(conn, run_id, source["id"], "url", res)
     _abort_on_auth(res)
     if not res.ok:
@@ -422,10 +426,10 @@ def process_url_source(conn: sqlite3.Connection, source: sqlite3.Row, run_id: in
     author = (data.get("author") or "").strip()
     conn.execute(
         "UPDATE sources SET status = 'ok', error = NULL, title = ?, author = ?, "
-        "summary = ?, content_chars = ?, content_path = ?, attempts = attempts + 1, "
-        "updated_at = ? WHERE id = ?",
+        "summary = ?, content_chars = ?, content_path = ?, images = ?, "
+        "attempts = attempts + 1, updated_at = ? WHERE id = ?",
         (title[:300], author[:200] or None, (data.get("summary") or "").strip(),
-         got.chars, str(path), db.now(), source["id"]),
+         got.chars, str(path), json.dumps(got.images), db.now(), source["id"]),
     )
     conn.commit()
     return {"status": "ok", "droplets": len(ids), "truncated": got.truncated,
