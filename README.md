@@ -10,6 +10,18 @@ a "From your feeds" section, and answers to your `#rain` requests.
 
 ## What changed from upstream
 
+Forked from Alexandre Variengien's rain, with these adaptations:
+
+- **Source:** everything comes from Readeck (bookmarks, article text, highlights, pictures) instead of an Obsidian note and rain's own fetching. Miniflux feeds arrive there too.
+- **Delivery:** the letter goes out by Telegram, pictures included. The website is not in use.
+- **The letter:** shorter, links open the Readeck copy, what is already read gets a line instead of a pitch, one already-read bookmark comes back every day, and quiet days are filled with unread bookmarks first.
+- **Feeds:** a "From your feeds" section, with length following what each post holds.
+- **Essay:** weekly, on Saturday.
+- **Safety:** Claude runs with a checked tool allowlist and no MCP, rain never fetches a saved page's own HTML, and it is meant to run as an unprivileged user in a systemd sandbox.
+- **Removed:** RSS polling, email, the threat watch, the plan-usage caps (now opt-in).
+
+In detail:
+
 | Upstream | This fork |
 | --- | --- |
 | Links come from an Obsidian crashpad note | Links come from Readeck bookmarks (`rain/readeck.py`) |

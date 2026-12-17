@@ -1425,6 +1425,9 @@ def test_topup_prefers_unread() -> None:
     again = [c["key"] for c in pipeline.topup_from_archive(conn, blocks, 0, revisit=1)]
     check("one thing already read comes back even on a full day",
           len(again) == 1 and "/read" in again[0], str(again))
+    conn.execute("UPDATE readeck_items SET is_feed = 1")
+    none = pipeline.topup_from_archive(conn, blocks, 2, revisit=1)
+    check("a feed post already read is never brought back", none == [], str(none))
     conn.close()
 
 

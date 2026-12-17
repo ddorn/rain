@@ -236,7 +236,9 @@ def topup_from_archive(conn: sqlite3.Connection, blocks: list[crashpad.Block], n
     """
     cands = unseen_candidates(conn, blocks)
     done = readeck.read_urls(conn)
-    read = [c for c in cands if c["key"] in done]
+    # A feed post already read is left out of the letter, so it is never picked here.
+    feed = {r["url"] for r in conn.execute("SELECT url FROM readeck_items WHERE is_feed = 1")}
+    read = [c for c in cands if c["key"] in done and c["key"] not in feed]
     back = sample_unseen(read, max(0, revisit), rng, 1.0)
     picked = sample_unseen([c for c in cands if c["key"] not in done], max(0, n), rng, ratio)
     if len(picked) < n:
