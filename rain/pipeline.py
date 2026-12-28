@@ -229,7 +229,7 @@ def topup_from_archive(conn: sqlite3.Connection, blocks: list[crashpad.Block], n
     """Ingest never-seen crashpad entries so a quiet run still has work: up to n the
     reader has not read, and `revisit` more that they have.
 
-    Unread comes first when filling a thin run; something finished or archived in
+    Unread comes first when filling a thin run, hand-saved before feed posts; something finished or archived in
     Readeck only fills what the unread pile cannot. The revisits are separate and are
     drawn whatever else the run holds, from the whole archive evenly: an old thing
     coming back is the point of them.
@@ -240,7 +240,12 @@ def topup_from_archive(conn: sqlite3.Connection, blocks: list[crashpad.Block], n
     feed = {r["url"] for r in conn.execute("SELECT url FROM readeck_items WHERE is_feed = 1")}
     read = [c for c in cands if c["key"] in done and c["key"] not in feed]
     back = sample_unseen(read, max(0, revisit), rng, 1.0)
-    picked = sample_unseen([c for c in cands if c["key"] not in done], max(0, n), rng, ratio)
+    unread = [c for c in cands if c["key"] not in done]
+    # What the reader saved by hand comes before what a feed pushed in.
+    picked = sample_unseen([c for c in unread if c["key"] not in feed], max(0, n), rng, ratio)
+    if len(picked) < n:
+        picked += sample_unseen([c for c in unread if c["key"] in feed],
+                                n - len(picked), rng, ratio)
     if len(picked) < n:
         taken = {c["key"] for c in back}
         picked += sample_unseen([c for c in read if c["key"] not in taken],

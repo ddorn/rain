@@ -186,7 +186,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     # 0 = never idle. Upstream holds back the archive top-up when nothing was read on the
     # website for this many days; this fork ships without the website, so nothing ever is.
     "pipeline.idle_days": "0",
-    "pipeline.topup_target": "8",
+    "pipeline.topup_target": "6",
     "pipeline.topup_recency_ratio": "10",
     "pipeline.revisit_per_run": "1",           # already-read bookmarks brought back each day
     "letters.daily_enabled": "1",
@@ -250,6 +250,11 @@ def init(conn: sqlite3.Connection) -> None:
         conn.execute("UPDATE settings SET value = '8' WHERE key = 'pipeline.topup_target' "
                      "AND value = '5'")
         conn.execute("INSERT INTO settings(key, value) VALUES ('migrated.topup_8', '1')")
+    # Eight made the letter a little long in use. Moved once, like the step before.
+    if conn.execute("SELECT 1 FROM settings WHERE key = 'migrated.topup_6'").fetchone() is None:
+        conn.execute("UPDATE settings SET value = '6' WHERE key = 'pipeline.topup_target' "
+                     "AND value = '8'")
+        conn.execute("INSERT INTO settings(key, value) VALUES ('migrated.topup_6', '1')")
     conn.commit()
 
 

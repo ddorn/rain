@@ -301,7 +301,8 @@ def status_markdown(st: dict) -> str:
     c = st["crashpad"]
     if c.get("exists"):
         lines.append(f"- Newest Readeck item: {c.get('newest_block') or '?'} UTC")
-    if st.get("login_expiry"):
+    # Only worth a line once it is close; by then it is also listed as a problem.
+    if st.get("login_expiry") and st["login_expiry"] - _utcnow() < timedelta(days=LOGIN_WARN_DAYS):
         lines.append(f"- Claude token valid until {st['login_expiry']:%Y-%m-%d}")
     if st["backlog"]:
         lines.append(f"- Waiting to be processed: {st['backlog']}")

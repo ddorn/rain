@@ -1425,6 +1425,13 @@ def test_topup_prefers_unread() -> None:
     again = [c["key"] for c in pipeline.topup_from_archive(conn, blocks, 0, revisit=1)]
     check("one thing already read comes back even on a full day",
           len(again) == 1 and "/read" in again[0], str(again))
+    more = [{"id": f"f{i}", "url": f"https://e.com/feed{i}", "created": "2026-03-01T08:00:00Z",
+             "labels": ["feed"]} for i in range(4)]
+    more += [{"id": "h1", "url": "https://e.com/hand1", "created": "2023-03-01T08:00:00Z"}]
+    readeck.remember(conn, more)
+    mixed = [c["key"] for c in pipeline.topup_from_archive(conn, readeck.blocks(more), 2)]
+    check("an old saved item comes before newer feed posts",
+          "https://e.com/hand1" in mixed and sum("/feed" in k for k in mixed) == 1, str(mixed))
     conn.execute("UPDATE readeck_items SET is_feed = 1")
     none = pipeline.topup_from_archive(conn, blocks, 2, revisit=1)
     check("a feed post already read is never brought back", none == [], str(none))
