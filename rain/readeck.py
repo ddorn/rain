@@ -121,6 +121,12 @@ def link(conn: sqlite3.Connection, url: str | None) -> str:
     return f"{config.READECK_LINK_URL}/bookmarks/{item['bookmark_id']}" if item else (url or "")
 
 
+def published(conn: sqlite3.Connection, url: str | None) -> str:
+    """The day the page was published, when Readeck knows it; else ""."""
+    row = conn.execute("SELECT published FROM readeck_items WHERE url = ?", (url,)).fetchone()
+    return (row["published"] or "") if row else ""
+
+
 def read_urls(conn: sqlite3.Connection) -> set[str]:
     return {r["url"] for r in conn.execute("SELECT url FROM readeck_items WHERE is_read = 1")}
 
@@ -133,18 +139,20 @@ def remember(conn: sqlite3.Connection, items: list[dict]) -> None:
             continue
         authors = item.get("authors") or []
         authors = [authors] if isinstance(authors, str) else authors
+        published = _when(item.get("published"))
         conn.execute(
             "INSERT INTO readeck_items(url, bookmark_id, title, authors, site, is_feed,"
-            " has_article, is_read, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            " has_article, is_read, published, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(url) DO UPDATE SET bookmark_id = excluded.bookmark_id,"
             " title = excluded.title, authors = excluded.authors, site = excluded.site,"
             " is_feed = excluded.is_feed, has_article = excluded.has_article,"
-            " is_read = excluded.is_read,"
+            " is_read = excluded.is_read, published = excluded.published,"
             " updated_at = excluded.updated_at",
             (url, str(item["id"]), (item.get("title") or "")[:300],
              "; ".join(a for a in authors if isinstance(a, str))[:300], _site(item)[:120],
              int(FEED_LABEL in (item.get("labels") or [])),
-             int(bool(item.get("has_article", True))), int(is_read(item)), db.now()))
+             int(bool(item.get("has_article", True))), int(is_read(item)),
+             published.strftime("%Y-%m-%d") if published else None, db.now()))
     mark_feed_origins(conn)
 
 

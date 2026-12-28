@@ -204,7 +204,11 @@ def _source_doc(conn: sqlite3.Connection, s: sqlite3.Row, limit: int) -> str:
                 f"Question: {s['block_text']}\n\nAnswer:\n{answer[:limit]}\n"
                 "</resource>")
     read = ' already_read="yes"' if s["key"] in readeck.read_urls(conn) else ""
-    return (f'<resource url="{readeck.link(conn, s["url"])}" saved="{s["last_seen"]}"{read}>\n'
+    pub = readeck.published(conn, s["key"])
+    pub = f' published="{pub}"' if pub else ""
+    # first_seen is the day the reader saved it; last_seen moves when rain picks it up.
+    return (f'<resource url="{readeck.link(conn, s["url"])}" saved="{s["first_seen"][:10]}"'
+            f'{pub}{read}>\n'
             f"Title: {s['title'] or s['url']}\nAuthor: {s['author'] or 'unknown'}\n\n"
             f"{_read_content(s, limit)}\n</resource>")
 
@@ -546,7 +550,7 @@ def feeds_section(conn: sqlite3.Connection, rows: list[sqlite3.Row],
         images: list[str] = []
         docs = "\n\n".join(
             f'<post feed="{s["origin"]}" url="{readeck.link(conn, s["url"])}" '
-            f'published="{s["last_seen"]}">\n'
+            f'published="{readeck.published(conn, s["key"]) or s["first_seen"][:10]}">\n'
             f"Title: {s['title'] or s['url']}\n\n"
             f"{_cite(_read_content(s, FEED_POST_CHARS), _source_images(s), images)}\n</post>"
             for s in subset)

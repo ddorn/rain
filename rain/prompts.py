@@ -168,7 +168,10 @@ the profile itself:
 </profile>
 
 There are {{n_sources}} resources. Each one comes with its URL, title, author and full
-text (long ones are truncated). One marked already_read="yes" is something the reader has
+text (long ones are truncated). Each carries the date the reader saved it, and its
+publication date when known. Mention a date only if the resource is old and that changes
+how the piece reads; the reader otherwise expects things to be recent. Use the dates to
+better understand the importance of the resource. One marked already_read="yes" is something the reader has
 finished: do not pitch it or summarise it; in a sentence or two, bring back the part most
 worth remembering, or say what it has to do with something else here. Tweets come as their thread (up to two tweets above the
 saved one), any quoted tweet, and the articles they link to. Images from the resources

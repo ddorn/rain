@@ -160,6 +160,7 @@ CREATE TABLE IF NOT EXISTS readeck_items (
     is_feed     INTEGER NOT NULL DEFAULT 0,    -- carries the label Miniflux pushes with
     has_article INTEGER NOT NULL DEFAULT 0,
     is_read     INTEGER NOT NULL DEFAULT 0,    -- finished or archived in Readeck
+    published   TEXT,                          -- YYYY-MM-DD, when Readeck knows it
     updated_at  TEXT NOT NULL
 );
 
@@ -284,7 +285,7 @@ def _migrate_columns(conn: sqlite3.Connection) -> None:
                     "images": "TEXT",          # tweets: JSON list of local image paths
                     "origin": "TEXT"},         # NULL = saved by hand; else the feed's site
         "digests": {"vcard_json": "TEXT"},     # daily: the vcard or highlight atop it
-        "readeck_items": {"is_read": "INTEGER NOT NULL DEFAULT 0"},
+        "readeck_items": {"is_read": "INTEGER NOT NULL DEFAULT 0", "published": "TEXT"},
         "claude_calls": {"thinking_tokens": "INTEGER"},
     }
     for table, columns in wanted.items():
