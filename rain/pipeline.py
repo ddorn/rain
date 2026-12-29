@@ -24,7 +24,6 @@ BLOCK_DROPLETS_TARGET = 5
 TOPUP_TARGET = 5
 # How much likelier the newest never-seen entry is to be drawn than the oldest one.
 TOPUP_RECENCY_RATIO = 10.0
-FEED_WEIGHT = 1 / 3         # a feed post in the top-up draw, against a hand-saved item
 
 
 class Aborted(Exception):
@@ -210,14 +209,11 @@ def recency_weights(candidates: list[dict],
 
 def sample_unseen(candidates: list[dict], n: int,
                   rng: random.Random | None = None,
-                  ratio: float = TOPUP_RECENCY_RATIO,
-                  light: set[str] | None = None) -> list[dict]:
-    """Draw up to n distinct candidates, weighted towards recent ones. Those whose key
-    is in `light` count for FEED_WEIGHT of what their date alone would give them."""
+                  ratio: float = TOPUP_RECENCY_RATIO) -> list[dict]:
+    """Draw up to n distinct candidates, weighted towards recent ones."""
     rng = rng or random.Random()
     pool = list(candidates)
-    weights = [w * (FEED_WEIGHT if light and c["key"] in light else 1.0)
-               for c, w in zip(pool, recency_weights(pool, ratio))]
+    weights = recency_weights(pool, ratio)
     picked: list[dict] = []
     while pool and len(picked) < n:
         # Weighted draw without replacement: take one, then remove it from the pool.
@@ -233,7 +229,7 @@ def topup_from_archive(conn: sqlite3.Connection, blocks: list[crashpad.Block], n
     """Ingest never-seen crashpad entries so a quiet run still has work: up to n the
     reader has not read, and `revisit` more that they have.
 
-    Unread comes first when filling a thin run, hand-saved more often than feed posts; something finished or archived in
+    Unread comes first when filling a thin run, something finished or archived in
     Readeck only fills what the unread pile cannot. The revisits are separate and are
     drawn whatever else the run holds, from the whole archive evenly: an old thing
     coming back is the point of them.
@@ -244,10 +240,7 @@ def topup_from_archive(conn: sqlite3.Connection, blocks: list[crashpad.Block], n
     feed = {r["url"] for r in conn.execute("SELECT url FROM readeck_items WHERE is_feed = 1")}
     read = [c for c in cands if c["key"] in done and c["key"] not in feed]
     back = sample_unseen(read, max(0, revisit), rng, 1.0)
-    # One draw over everything unread, by recency; a feed post weighs less than
-    # something the reader saved by hand, so more of the saved ones come up.
-    picked = sample_unseen([c for c in cands if c["key"] not in done], max(0, n), rng, ratio,
-                           light=feed)
+    picked = sample_unseen([c for c in cands if c["key"] not in done], max(0, n), rng, ratio)
     if len(picked) < n:
         taken = {c["key"] for c in back}
         picked += sample_unseen([c for c in read if c["key"] not in taken],
